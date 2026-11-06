@@ -2,6 +2,8 @@ import copy
 import base64
 import hashlib
 import hmac
+import html
+import http.cookies
 import ipaddress
 import json
 import logging
@@ -846,6 +848,114 @@ def _coerce_numeric_claim(claims: dict[str, Any], name: str) -> float | None:
     return number
 
 
+# ---------------------------------------------------------------------------
+# OIDC login-failure handling (callback / start)
+#
+# The browser must never see raw JSON (or tracebacks) from the OIDC flow, and
+# the callback must never answer with a 5xx: bad input stays 4xx, upstream
+# failures are mapped to 424. An invalid/expired/replayed state gets exactly
+# ONE automatic retry (a fresh /api/auth/oidc/start flow); a short-lived
+# signed cookie guards against loops, after which a clean HTML error page
+# with a "Try again" link is shown.
+# ---------------------------------------------------------------------------
+
+_RETRY_COOKIE_NAME = "hermes_oidc_retry"
+_RETRY_COOKIE_MAX_AGE = 300  # one login round-trip window
+
+
+def _retry_cookie_sign(stamp: str) -> str:
+    from api.auth import _signing_key
+
+    return hmac.new(_signing_key(), stamp.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def _retry_cookie_value() -> str:
+    stamp = str(int(time.time()))
+    return f"{stamp}.{_retry_cookie_sign(stamp)}"
+
+
+def retry_cookie_seen(cookie_header: str | None) -> bool:
+    """True when the browser presents a valid, unexpired retry-guard cookie.
+
+    The guard is set when the callback auto-redirects once after an
+    invalid/expired/replayed state; its presence means "we already retried —
+    stop redirecting" (loop guard).
+    """
+    if not cookie_header:
+        return False
+    try:
+        cookie = http.cookies.SimpleCookie()
+        cookie.load(cookie_header)
+        morsel = cookie.get(_RETRY_COOKIE_NAME)
+        if morsel is None:
+            return False
+        value = morsel.value
+    except Exception:
+        return False
+    stamp, sep, sig = value.partition(".")
+    if not sep:
+        return False
+    try:
+        if time.time() - int(stamp) > _RETRY_COOKIE_MAX_AGE:
+            return False
+    except ValueError:
+        return False
+    return hmac.compare_digest(_retry_cookie_sign(stamp), sig)
+
+
+def retry_cookie_header(handler=None, *, clear: bool = False) -> str:
+    """Set-Cookie header for the retry guard (``clear=True`` expires it)."""
+    cookie = http.cookies.SimpleCookie()
+    cookie[_RETRY_COOKIE_NAME] = "" if clear else _retry_cookie_value()
+    cookie[_RETRY_COOKIE_NAME]["httponly"] = True
+    cookie[_RETRY_COOKIE_NAME]["samesite"] = "Lax"
+    cookie[_RETRY_COOKIE_NAME]["path"] = "/"
+    cookie[_RETRY_COOKIE_NAME]["max-age"] = "0" if clear else str(_RETRY_COOKIE_MAX_AGE)
+    if not clear:
+        from api.auth import _is_secure_context
+
+        if _is_secure_context(handler):
+            cookie[_RETRY_COOKIE_NAME]["secure"] = True
+    return cookie[_RETRY_COOKIE_NAME].OutputString()
+
+
+def oidc_error_page(handler, status: int, message: str, *, title: str = "Sign-in failed") -> bool:
+    """Render a clean HTML error page for the OIDC login flow (never JSON)."""
+    safe_title = html.escape(title, quote=True)
+    safe_message = html.escape(str(message))
+    page = (
+        "<!doctype html>\n"
+        '<html lang="en"><head><meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{safe_title}</title>\n"
+        "<style>"
+        "body{margin:0;background:#0f1115;color:#e8eaed;"
+        "font-family:system-ui,-apple-system,'Segoe UI',sans-serif}"
+        "main{max-width:42rem;margin:18vh auto;padding:0 1.5rem}"
+        "h1{font-size:1.4rem;margin:0 0 .75rem}"
+        "p{line-height:1.5;color:#b8bcc4}"
+        "a{color:#7ab4ff;text-decoration:none}"
+        "a:hover{text-decoration:underline}"
+        "</style>\n"
+        "</head><body><main>\n"
+        f"<h1>{safe_title}</h1>\n"
+        f"<p>{safe_message}</p>\n"
+        '<p><a href="/api/auth/oidc/start?next=/">Try again</a></p>\n'
+        "</main></body></html>\n"
+    )
+    data = page.encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "text/html; charset=utf-8")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(data)))
+    from api.helpers import _security_headers
+
+    _security_headers(handler)
+    handler.end_headers()
+    handler.wfile.write(data)
+    return True
+
+
 def _enforce_allowlist(
     claims: dict[str, Any],
     *,
@@ -856,13 +966,33 @@ def _enforce_allowlist(
         return
     claim_value = _get_claim_path(claims, allow_claim)
     if claim_value is None:
+        # Claim names are not secret; log which claims the ID token actually
+        # carried so a missing-claim misconfiguration is diagnosable.
+        logger.warning(
+            "OIDC allowlist: claim %r missing from verified ID token "
+            "(claim keys present: %s)",
+            allow_claim,
+            sorted(str(key) for key in claims),
+        )
         raise OIDCAuthError("OIDC identity is not allowed", status_code=403)
     actual_values = _claim_values(claim_value)
     if allow_values:
         if not any(value in actual_values for value in allow_values):
+            # Group names are not secret; the allowed list is not logged.
+            logger.warning(
+                "OIDC allowlist: claim %r value %r does not intersect the "
+                "allowed group list",
+                allow_claim,
+                sorted(actual_values),
+            )
             raise OIDCAuthError("OIDC identity is not allowed", status_code=403)
         return
     if not actual_values:
+        logger.warning(
+            "OIDC allowlist: claim %r present but empty (raw value: %r)",
+            allow_claim,
+            claim_value,
+        )
         raise OIDCAuthError("OIDC identity is not allowed", status_code=403)
 
 

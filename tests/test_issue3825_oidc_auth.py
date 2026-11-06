@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import io
 import json
 import socket
@@ -120,13 +122,27 @@ def test_oidc_callback_exchanges_code_and_sets_existing_session_cookie(monkeypat
         captured["request_base_url"] = request_base_url
         captured["state"] = state
         captured["code"] = code
-        return {"next_path": "/chat/123"}
+        return {
+            "next_path": "/chat/123",
+            "email": "su1@vr2.in",
+            "subject": "sub-admin-1",
+            "claims": {
+                "email": "su1@vr2.in",
+                "sub": "sub-admin-1",
+                "groups": ["hermes-admins"],
+            },
+        }
 
     monkeypatch.setattr(
         "api.auth_oidc.complete_authorization_code_flow",
         fake_complete_authorization_code_flow,
     )
-    monkeypatch.setattr(auth, "create_session", lambda: "session-token.signature")
+    monkeypatch.setattr(
+        auth, "create_session", lambda **_kwargs: "session-token.signature"
+    )
+    # The success path signs the profile cookie against the new session
+    # token, so the fake session must pass verification for that step.
+    monkeypatch.setattr(auth, "verify_session", lambda _cookie: True)
 
     handler = RouteFakeHandler()
     routes.handle_get(
@@ -145,12 +161,25 @@ def test_oidc_callback_exchanges_code_and_sets_existing_session_cookie(monkeypat
     }
     assert handler.header_values("Location") == ["/chat/123"]
     cookie_headers = handler.header_values("Set-Cookie")
-    assert len(cookie_headers) == 1
-    assert auth.COOKIE_NAME in cookie_headers[0]
-    assert "session-token.signature" in cookie_headers[0]
+    assert len(cookie_headers) == 2
+    [auth_cookie] = [c for c in cookie_headers if auth.COOKIE_NAME in c]
+    assert "session-token.signature" in auth_cookie
+    # The second cookie pins the identity to its profile; an admin (hermes-admins
+    # group) binds to the legacy "default" profile.
+    [profile_cookie] = [c for c in cookie_headers if c != auth_cookie]
+    _cookie_name, _, profile_value = profile_cookie.split(";", 1)[0].partition("=")
+    assert profile_value.startswith("default.")
 
 
-def test_oidc_callback_rejects_invalid_state_without_setting_session_cookie(monkeypatch):
+def _body(handler) -> str:
+    return handler.wfile.getvalue().decode("utf-8")
+
+
+def test_oidc_callback_invalid_state_redirects_once_with_retry_guard(monkeypatch):
+    """A3: an invalid/expired/replayed state gets exactly ONE automatic
+    retry — a 302 to a fresh flow plus the signed retry-guard cookie (no
+    raw JSON, no 5xx, no session cookie)."""
+    import api.auth as auth
     import api.routes as routes
     from api.auth_oidc import OIDCAuthError
 
@@ -168,12 +197,48 @@ def test_oidc_callback_rejects_invalid_state_without_setting_session_cookie(monk
         ),
     )
 
+    assert handler.status == 302
+    [location] = handler.header_values("Location")
+    assert location.startswith("/api/auth/oidc/start")
+    cookies = handler.header_values("Set-Cookie")
+    assert any("hermes_oidc_retry=" in cookie for cookie in cookies)
+    assert not any(auth.COOKIE_NAME in cookie for cookie in cookies)
+    assert _body(handler) == ""
+
+
+def test_oidc_callback_invalid_state_after_retry_guard_shows_clean_html_page(monkeypatch):
+    """A3: once the retry guard is present, a second bad-state callback stops
+    redirecting and renders a clean HTML error page (never raw JSON)."""
+    import api.auth_oidc as auth_oidc
+    import api.routes as routes
+    from api.auth_oidc import OIDCAuthError
+
+    monkeypatch.setattr(
+        "api.auth_oidc.complete_authorization_code_flow",
+        lambda *_args: (_ for _ in ()).throw(OIDCAuthError("Invalid OIDC state", status_code=401)),
+    )
+
+    handler = RouteFakeHandler()
+    handler.headers["Cookie"] = f"hermes_oidc_retry={auth_oidc._retry_cookie_value()}"
+    routes.handle_get(
+        handler,
+        SimpleNamespace(
+            path="/api/auth/oidc/callback",
+            query="state=missing-state&code=code-token",
+        ),
+    )
+
     assert handler.status == 401
-    assert handler.json_body()["error"] == "Invalid OIDC state"
+    body = _body(handler)
+    assert '"error"' not in body
+    assert "text/html" in ";".join(handler.header_values("Content-Type"))
+    assert "Try again" in body
     assert handler.header_values("Set-Cookie") == []
 
 
-def test_oidc_callback_rejects_allowlist_failure_without_setting_session_cookie(monkeypatch):
+def test_oidc_callback_rejects_allowlist_failure_with_clean_html_page(monkeypatch):
+    """A3: the 403 allowlist rejection renders a clean HTML page (not JSON)
+    and sets no session cookie."""
     import api.routes as routes
     from api.auth_oidc import OIDCAuthError
 
@@ -192,8 +257,115 @@ def test_oidc_callback_rejects_allowlist_failure_without_setting_session_cookie(
     )
 
     assert handler.status == 403
-    assert handler.json_body()["error"] == "OIDC identity is not allowed"
+    body = _body(handler)
+    assert "OIDC identity is not allowed" in body
+    assert '"error"' not in body
+    assert "Try again" in body
     assert handler.header_values("Set-Cookie") == []
+
+
+def test_oidc_callback_maps_upstream_5xx_to_424_html(monkeypatch):
+    """C3 regression: the callback never returns a 5xx — upstream failures
+    become 424 with a clean HTML page."""
+    import api.routes as routes
+    from api.auth_oidc import OIDCAuthError
+
+    monkeypatch.setattr(
+        "api.auth_oidc.complete_authorization_code_flow",
+        lambda *_args: (_ for _ in ()).throw(
+            OIDCAuthError(
+                "OIDC token endpoint rejected the code exchange: invalid_grant",
+                status_code=502,
+            )
+        ),
+    )
+
+    handler = RouteFakeHandler()
+    routes.handle_get(
+        handler,
+        SimpleNamespace(
+            path="/api/auth/oidc/callback",
+            query="state=state-token&code=code-token",
+        ),
+    )
+
+    assert handler.status == 424
+    body = _body(handler)
+    assert "invalid_grant" in body
+    assert '"error"' not in body
+
+
+def test_oidc_callback_error_param_renders_clean_html_page_without_retry(monkeypatch):
+    """A3: an IdP-provided error (e.g. access_denied) renders a clean HTML
+    page directly — no automatic retry redirect, no cookies."""
+    import api.routes as routes
+
+    handler = RouteFakeHandler()
+    routes.handle_get(
+        handler,
+        SimpleNamespace(
+            path="/api/auth/oidc/callback",
+            query="error=access_denied&error_description=User%20denied&state=state-token",
+        ),
+    )
+
+    assert handler.status == 401
+    body = _body(handler)
+    assert "User denied" in body
+    assert '"error"' not in body
+    assert handler.header_values("Set-Cookie") == []
+    assert handler.header_values("Location") == []
+
+
+def test_oidc_start_clears_retry_guard_cookie(monkeypatch):
+    """A fresh flow at /start expires any retry guard left by a failed one."""
+    import api.routes as routes
+
+    monkeypatch.setattr(
+        "api.auth_oidc.build_authorization_redirect",
+        lambda request_base_url, next_path: "https://idp.example/authorize?state=state-token",
+    )
+
+    handler = RouteFakeHandler()
+    routes.handle_get(
+        handler,
+        SimpleNamespace(path="/api/auth/oidc/start", query="next=%2F"),
+    )
+
+    assert handler.status == 302
+    clear_cookies = [c for c in handler.header_values("Set-Cookie") if "hermes_oidc_retry" in c]
+    assert len(clear_cookies) == 1
+    assert "Max-Age=0" in clear_cookies[0]
+
+
+def test_oidc_error_page_escapes_untrusted_message():
+    """Provider/client-supplied error text must be HTML-escaped."""
+    import api.auth_oidc as auth_oidc
+
+    handler = RouteFakeHandler()
+    auth_oidc.oidc_error_page(handler, 401, '<script>alert("x")</script>')
+
+    body = _body(handler)
+    assert "<script>alert" not in body
+    assert "&lt;script&gt;" in body
+
+
+def test_retry_guard_cookie_rejects_tampered_expired_and_garbage():
+    import api.auth as auth
+    import api.auth_oidc as auth_oidc
+
+    assert auth_oidc.retry_cookie_seen(f"hermes_oidc_retry={auth_oidc._retry_cookie_value()}") is True
+
+    stamp = str(int(time.time()) - auth_oidc._RETRY_COOKIE_MAX_AGE - 60)
+    expired_sig = hmac.new(
+        auth._signing_key(), stamp.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    assert auth_oidc.retry_cookie_seen(f"hermes_oidc_retry={stamp}.{expired_sig}") is False
+
+    assert auth_oidc.retry_cookie_seen("hermes_oidc_retry=123.deadbeef") is False
+    assert auth_oidc.retry_cookie_seen("hermes_oidc_retry=not.a.cookie.value") is False
+    assert auth_oidc.retry_cookie_seen("other_cookie=1") is False
+    assert auth_oidc.retry_cookie_seen(None) is False
 
 
 def test_auth_status_reports_oidc_capability_without_regressing_passkey_fields(monkeypatch):

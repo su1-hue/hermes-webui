@@ -16466,7 +16466,13 @@ def handle_get(handler, parsed) -> bool:
         return t(handler, _page, content_type="text/html; charset=utf-8")
 
     if parsed.path == "/api/auth/oidc/start":
-        from api.auth_oidc import OIDCAuthError, OIDCConfigError, build_authorization_redirect
+        from api.auth_oidc import (
+            OIDCAuthError,
+            OIDCConfigError,
+            build_authorization_redirect,
+            oidc_error_page,
+            retry_cookie_header,
+        )
 
         next_path = _safe_login_redirect_path(
             parse_qs(parsed.query or "").get("next", [""])[0]
@@ -16476,12 +16482,15 @@ def handle_get(handler, parsed) -> bool:
                 _request_base_url(handler), next_path
             )
         except OIDCConfigError as exc:
-            return j(handler, {"error": str(exc)}, status=404)
+            return oidc_error_page(handler, 404, str(exc), title="Sign-in unavailable")
         except OIDCAuthError as exc:
-            return j(handler, {"error": str(exc)}, status=exc.status_code)
+            status = 424 if exc.status_code >= 500 else exc.status_code
+            return oidc_error_page(handler, status, str(exc), title="Sign-in unavailable")
         handler.send_response(302)
         handler.send_header("Location", location)
         handler.send_header("Cache-Control", "no-store")
+        # A fresh flow starts here: drop any retry guard from a failed attempt.
+        handler.send_header("Set-Cookie", retry_cookie_header(handler, clear=True))
         handler.send_header("Content-Length", "0")
         _security_headers(handler)
         handler.end_headers()
@@ -16489,25 +16498,52 @@ def handle_get(handler, parsed) -> bool:
 
     if parsed.path == "/api/auth/oidc/callback":
         from api.auth import _build_profile_cookie_header, create_session, set_auth_cookie
-        from api.auth_oidc import OIDCAuthError, OIDCConfigError, complete_authorization_code_flow
+        from api.auth_oidc import (
+            OIDCAuthError,
+            OIDCConfigError,
+            complete_authorization_code_flow,
+            oidc_error_page,
+            retry_cookie_header,
+            retry_cookie_seen,
+        )
+
+        def _callback_failure(status: int, message: str, *, retryable_state: bool = False) -> bool:
+            # A3 contract: the callback never answers with raw JSON or a 5xx.
+            # An invalid/expired/replayed state gets exactly ONE automatic
+            # retry (a fresh flow); the signed retry-guard cookie stops any
+            # loop, after which a clean HTML error page is shown.
+            if status >= 500:
+                status = 424
+            if retryable_state and not retry_cookie_seen(handler.headers.get("Cookie")):
+                handler.send_response(302)
+                handler.send_header("Location", "/api/auth/oidc/start?next=/")
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("Set-Cookie", retry_cookie_header(handler))
+                _security_headers(handler)
+                handler.end_headers()
+                return True
+            return oidc_error_page(handler, status, message)
 
         query = parse_qs(parsed.query or "")
         error = str(query.get("error", [""])[0] or "").strip()
         if error:
             description = str(query.get("error_description", [""])[0] or "").strip()
-            return j(handler, {"error": description or error}, status=401)
+            return _callback_failure(401, description or error)
         state = str(query.get("state", [""])[0] or "").strip()
         code = str(query.get("code", [""])[0] or "").strip()
         if not state or not code:
-            return j(handler, {"error": "Missing OIDC callback state or code"}, status=400)
+            return _callback_failure(400, "Missing OIDC callback state or code")
         try:
             result = complete_authorization_code_flow(
                 _request_base_url(handler), state, code
             )
         except OIDCConfigError as exc:
-            return j(handler, {"error": str(exc)}, status=404)
+            return _callback_failure(404, str(exc))
         except OIDCAuthError as exc:
-            return j(handler, {"error": str(exc)}, status=exc.status_code)
+            # 401 here means invalid/expired/replayed state -> one auto-retry.
+            return _callback_failure(
+                exc.status_code, str(exc), retryable_state=(exc.status_code == 401)
+            )
 
         # Bind the authenticated identity to a per-user profile (isolation).
         # The identity comes ONLY from the verified ID token (sub/email/groups);
