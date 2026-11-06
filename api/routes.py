@@ -13319,6 +13319,159 @@ def _oidc_login_html(parsed) -> str:
     )
 
 
+# ── OIDC SSO identity → per-user profile binding (per-user isolation) ─────────
+#
+# The upstream WebUI ships a signed, session-bound profile cookie and a
+# ``bound_profile`` enforcement hook, but the OIDC callback created an anonymous
+# session. These helpers close that gap: map an authenticated Authentik identity
+# to a deterministic profile, record it in a user registry, and audit admin
+# cross-profile switches. The active profile always comes from the server
+# session, never from client input (see api/auth.py::check_auth).
+
+_HERMES_ADMIN_GROUP = "hermes-admins"
+_PROFILE_ID_RE_STR = r"[a-z0-9][a-z0-9_-]{0,63}"
+
+
+def _hermes_admin_emails() -> set:
+    """Operator emails that are treated as admins regardless of group membership.
+
+    Overridable via HERMES_WEBUI_ADMIN_EMAILS (comma-separated); defaults to the
+    primary operator. Membership in the hermes-admins group is an independent,
+    equivalent admin signal (see _hermes_identity_from_oidc).
+    """
+    raw = os.getenv("HERMES_WEBUI_ADMIN_EMAILS", "").strip() or "su1@vr2.in"
+    return {e.strip().lower() for e in raw.split(",") if e.strip()}
+
+
+def _hermes_profile_for_identity(email: str, sub: str) -> str:
+    """Deterministic per-user profile slug: sanitized email local-part + short hash of sub.
+
+    The result always matches the profile-ID regex so it can be used directly as a
+    profile name. The short hash of the stable ``sub`` keeps the slug unique even
+    if two identities share a local-part, and keeps it stable across email changes.
+    """
+    local = (email or "").split("@", 1)[0].strip().lower()
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", local).strip("-_")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = "user"
+    digest = hashlib.sha256((sub or email or "unknown").encode("utf-8")).hexdigest()[:6]
+    name = (cleaned + "-" + digest)[:64]
+    if not re.fullmatch(_PROFILE_ID_RE_STR, name):
+        name = "user-" + digest
+    return name
+
+
+def _hermes_identity_from_oidc(result: dict) -> dict:
+    """Derive the Hermes identity (profile, admin flag, groups) from an OIDC result.
+
+    ``result`` is the dict returned by ``complete_authorization_code_flow`` with
+    keys ``subject``, ``email``, ``claims`` (full verified ID-token claims) and
+    ``next_path``. Admin = member of the hermes-admins group OR an operator email.
+    Admins bind to the ``default`` profile (which owns all legacy data); everyone
+    else gets a deterministic per-user profile.
+    """
+    claims = result.get("claims") or {}
+    email = str(result.get("email") or claims.get("email") or "").strip()
+    sub = str(result.get("subject") or claims.get("sub") or "").strip()
+    groups_raw = claims.get("groups")
+    if isinstance(groups_raw, str):
+        groups = {g.strip().lower() for g in groups_raw.split(",") if g.strip()}
+    elif isinstance(groups_raw, (list, tuple, set)):
+        groups = {str(g).strip().lower() for g in groups_raw if str(g).strip()}
+    else:
+        groups = set()
+    is_admin = (_HERMES_ADMIN_GROUP in groups) or (email.lower() in _hermes_admin_emails())
+    profile = "default" if is_admin else _hermes_profile_for_identity(email, sub)
+    return {
+        "email": email,
+        "sub": sub,
+        "groups": sorted(groups),
+        "is_admin": is_admin,
+        "profile": profile,
+    }
+
+
+def _hermes_webui_state_dir() -> Path:
+    from api.config import STATE_DIR
+
+    return Path(STATE_DIR)
+
+
+def _load_user_registry() -> dict:
+    """Load the OIDC user registry (sub/email -> identity + profile)."""
+    path = _hermes_webui_state_dir() / "users.json"
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        logger.warning("Failed to read OIDC user registry", exc_info=True)
+    return {}
+
+
+def _save_user_registry(registry: dict) -> None:
+    """Atomically persist the OIDC user registry (0600; contains no secrets)."""
+    import tempfile
+
+    d = _hermes_webui_state_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(d), suffix=".users.tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(registry, f, indent=2, sort_keys=True)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, d / "users.json")
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception:
+        logger.warning("Failed to save OIDC user registry", exc_info=True)
+
+
+def _register_oidc_user(identity: dict) -> None:
+    """Upsert an identity into the user registry on login."""
+    registry = _load_user_registry()
+    key = identity.get("sub") or identity.get("email") or "unknown"
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    entry = registry.get(key) if isinstance(registry.get(key), dict) else {}
+    entry.update({
+        "email": identity.get("email"),
+        "sub": identity.get("sub"),
+        "profile": identity.get("profile"),
+        "admin": bool(identity.get("is_admin")),
+        "groups": identity.get("groups"),
+        "last_login": now,
+    })
+    entry["first_login"] = entry.get("first_login") or now
+    registry[key] = entry
+    _save_user_registry(registry)
+
+
+def _audit_admin_event(action: str, actor_email: str, detail: dict | None = None) -> None:
+    """Append a JSON line to the admin audit log (0600)."""
+    d = _hermes_webui_state_dir()
+    record = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "action": action,
+        "actor": actor_email or "unknown",
+    }
+    if detail:
+        record.update(detail)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / "audit.log"
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, sort_keys=True) + "\n")
+        os.chmod(path, 0o600)
+    except Exception:
+        logger.warning("Failed to write admin audit log", exc_info=True)
+
+
 # ── Logs endpoint ─────────────────────────────────────────────────────────────
 _LOG_FILE_WHITELIST = {
     "agent": "agent.log",
@@ -16335,7 +16488,7 @@ def handle_get(handler, parsed) -> bool:
         return True
 
     if parsed.path == "/api/auth/oidc/callback":
-        from api.auth import create_session, set_auth_cookie
+        from api.auth import _build_profile_cookie_header, create_session, set_auth_cookie
         from api.auth_oidc import OIDCAuthError, OIDCConfigError, complete_authorization_code_flow
 
         query = parse_qs(parsed.query or "")
@@ -16355,7 +16508,36 @@ def handle_get(handler, parsed) -> bool:
             return j(handler, {"error": str(exc)}, status=404)
         except OIDCAuthError as exc:
             return j(handler, {"error": str(exc)}, status=exc.status_code)
-        cookie_val = create_session()
+
+        # Bind the authenticated identity to a per-user profile (isolation).
+        # The identity comes ONLY from the verified ID token (sub/email/groups);
+        # nothing from the client is trusted here.
+        identity = _hermes_identity_from_oidc(result)
+        email = identity["email"]
+        profile = identity["profile"]
+        is_admin = identity["is_admin"]
+
+        # Auto-create the per-user profile on first login. The admin/default
+        # profile already exists and owns the legacy data, so skip it. Creation is
+        # best-effort: the profile home is also created lazily by the agent layer,
+        # so a failure here still binds the user to their (empty) home.
+        if profile != "default":
+            from api.profiles import create_profile_api
+            try:
+                create_profile_api(profile)
+            except Exception:
+                logger.warning(
+                    "OIDC: failed to auto-create profile %s", profile, exc_info=True
+                )
+
+        cookie_val = create_session(
+            auth_type="oidc",
+            username=email,
+            bound_profile=profile,
+            extra={"admin": is_admin, "sub": identity["sub"], "groups": identity["groups"]},
+        )
+        _register_oidc_user(identity)
+
         handler.send_response(302)
         handler.send_header(
             "Location",
@@ -16364,6 +16546,9 @@ def handle_get(handler, parsed) -> bool:
         handler.send_header("Cache-Control", "no-store")
         _security_headers(handler)
         set_auth_cookie(handler, cookie_val)
+        # Pin the browser to this identity's profile with a cookie signed for the
+        # new session token; check_auth enforces the binding on every request.
+        handler.send_header("Set-Cookie", _build_profile_cookie_header(profile, cookie_val))
         handler.send_header("Content-Length", "0")
         handler.end_headers()
         return True
@@ -16402,11 +16587,51 @@ def handle_get(handler, parsed) -> bool:
         }
         if is_trusted_auth_enabled() or (session_info and session_info.get("auth_type") == "trusted"):
             payload["trusted_auth_enabled"] = True
-        if session_info and session_info.get("auth_type") == "trusted":
+        if session_info and session_info.get("auth_type") in ("trusted", "oidc"):
             payload["auth_type"] = session_info.get("auth_type")
             payload["user"] = session_info.get("username")
             payload["bound_profile"] = session_info.get("bound_profile")
+            if session_info.get("auth_type") == "oidc":
+                payload["admin"] = bool(session_info.get("admin"))
         return j(handler, payload)
+
+    if parsed.path == "/api/admin/users":
+        # Admin-only: list the OIDC user registry, the known profiles, and the
+        # admin's current active/bound profile. Non-admins get 403.
+        from api.auth import ensure_trusted_auth_session
+        from api.profiles import get_active_profile_name, list_profiles_api
+        session_info = ensure_trusted_auth_session(handler)
+        if not session_info or not session_info.get("admin"):
+            return j(handler, {"error": "Forbidden"}, status=403)
+        registry = _load_user_registry()
+        users = []
+        for key, v in registry.items():
+            if not isinstance(v, dict):
+                continue
+            users.append({
+                "key": key,
+                "email": v.get("email"),
+                "sub": v.get("sub"),
+                "profile": v.get("profile"),
+                "admin": bool(v.get("admin")),
+                "groups": v.get("groups"),
+                "first_login": v.get("first_login"),
+                "last_login": v.get("last_login"),
+            })
+        users.sort(key=lambda u: (not u.get("admin"), (u.get("email") or "").lower()))
+        try:
+            profiles = [p.get("name") for p in list_profiles_api() if p.get("name")]
+        except Exception:
+            logger.warning("admin/users: failed to list profiles", exc_info=True)
+            profiles = []
+        return j(handler, {
+            "admin": True,
+            "actor": session_info.get("username"),
+            "active_profile": get_active_profile_name(),
+            "bound_profile": session_info.get("bound_profile"),
+            "users": users,
+            "profiles": profiles,
+        })
 
     if parsed.path.startswith("/api/share/"):
         # Share tokens are case-sensitive (secrets.token_urlsafe), so the
@@ -17419,6 +17644,7 @@ def handle_get(handler, parsed) -> bool:
     # ── Profile API (GET) ──
     if parsed.path == "/api/profiles":
         from api import profiles as profiles_api
+        from api.auth import ensure_trusted_auth_session
         diag = RequestDiagnostics.maybe_start("GET", parsed.path, logger=logger, print_fn=getattr(handler, '_safe_webui_print', None))
         try:
             diag.stage("list_profiles_api") if diag else None
@@ -17426,12 +17652,26 @@ def handle_get(handler, parsed) -> bool:
             diag.stage("active_profile_lookup") if diag else None
             active = profiles_api.get_active_profile_name()
             diag.stage("isolated_mode_check") if diag else None
+            single_profile_mode = _is_isolated_profile_mode()
+            # Per-user isolation (SSO): an identity-bound (OIDC) non-admin
+            # session may only see its own bound profile. This hides every
+            # other user's profile from the sidebar/profile dropdown so no
+            # cross-user metadata (names, models, skill counts) leaks. Admins
+            # keep the full list so the admin user switcher works. The real
+            # data boundary is the request-profile pin in check_auth; this is
+            # the UI-level isolation of the "profiles" sidebar item.
+            _sess = ensure_trusted_auth_session(handler)
+            _bound = (_sess or {}).get('bound_profile')
+            _is_admin = bool((_sess or {}).get('admin'))
+            if _bound and not _is_admin:
+                profiles_payload = [p for p in profiles_payload if p.get('name') == _bound]
+                single_profile_mode = True
             return j(
                 handler,
                 {
                     "profiles": profiles_payload,
                     "active": active,
-                    "single_profile_mode": _is_isolated_profile_mode(),
+                    "single_profile_mode": single_profile_mode,
                 },
             )
         finally:
@@ -21268,6 +21508,49 @@ def handle_post(handler, parsed) -> bool:
         handler.end_headers()
         handler.wfile.write(body)
         return True
+
+    if parsed.path == "/api/admin/switch":
+        # Admin-only: switch the admin's active profile by re-issuing the
+        # session-bound profile cookie for the target profile. The target must be
+        # an existing profile; the new cookie is signed for THIS session's token,
+        # so it cannot be replayed by or against another user. Every switch is
+        # appended to the audit log. Non-admins get 403.
+        from api.auth import (
+            _build_profile_cookie_header,
+            ensure_trusted_auth_session,
+            parse_cookie,
+        )
+        from api.profiles import _PROFILE_ID_RE, get_active_profile_name, list_profiles_api
+
+        session_info = ensure_trusted_auth_session(handler)
+        if not session_info or not session_info.get("admin"):
+            return j(handler, {"error": "Forbidden"}, status=403)
+        target = str((body or {}).get("profile") or "").strip()
+        if not target or (target != "default" and not _PROFILE_ID_RE.fullmatch(target)):
+            return j(handler, {"error": "Invalid profile"}, status=400)
+        try:
+            existing = {p.get("name") for p in list_profiles_api() if p.get("name")}
+        except Exception:
+            logger.warning("admin/switch: failed to list profiles", exc_info=True)
+            existing = set()
+        existing.add("default")
+        if target not in existing:
+            return j(handler, {"error": "Profile not found"}, status=404)
+        from_profile = get_active_profile_name()
+        cookie_value = parse_cookie(handler)
+        if not cookie_value:
+            return j(handler, {"error": "No active session"}, status=401)
+        profile_header = _build_profile_cookie_header(target, cookie_value)
+        _audit_admin_event(
+            "switch",
+            str(session_info.get("username") or ""),
+            {"from": from_profile, "to": target},
+        )
+        return j(
+            handler,
+            {"ok": True, "profile": target, "from": from_profile},
+            extra_headers={"Set-Cookie": profile_header},
+        )
 
     if parsed.path == "/api/auth/passkey/options":
         from api.auth import _passkey_feature_flag_enabled, is_auth_enabled

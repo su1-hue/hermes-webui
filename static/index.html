@@ -72,6 +72,16 @@
   }
 })()</script>
 <link rel="stylesheet" href="static/style.css?v=__WEBUI_VERSION__">
+  <style>
+    /* Admin "Viewing as" banner (SSO per-user isolation) — shown only while an
+       admin is browsing another user's profile; hidden for non-admins. */
+    .admin-viewing-banner{display:flex;align-items:center;justify-content:center;gap:12px;padding:4px 12px;font-size:12px;font-weight:500;background:rgba(56,137,253,.16);border-bottom:1px solid rgba(56,137,253,.35);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .admin-viewing-banner[hidden]{display:none;}
+    .admin-viewing-label{overflow:hidden;text-overflow:ellipsis;}
+    .admin-viewing-back{flex-shrink:0;background:none;border:1px solid var(--border2);color:var(--text);border-radius:6px;cursor:pointer;font-size:11px;font-weight:500;padding:2px 10px;transition:background-color .15s,border-color .15s;}
+    .admin-viewing-back:hover{background:var(--hover-bg);border-color:var(--border);}
+    .admin-user-dd-title{padding:8px 14px 6px;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);}
+  </style>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css" integrity="sha384-LJcOxlx9IMbNXDqJ2axpfEQKkAYbFjJfhXexLfiRJhjDU81mzgkiQq8rkV0j6dVh" crossorigin="anonymous">
   <!-- KaTeX math rendering CSS (loaded eagerly from vendored assets to prevent font CSP noise) -->
   <link rel="stylesheet" href="static/vendor/katex/0.16.22/katex.min.css">
@@ -127,6 +137,11 @@
       <span class="app-titlebar-profile-label" id="titlebarProfileLabel">default</span>
       <span class="app-titlebar-profile-chevron" aria-hidden="true"><svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>
     </button>
+    <button class="app-titlebar-profile" id="adminUserBtn" type="button" onclick="adminUserToggle(event)" aria-label="Switch user (admin)" style="display:none">
+      <span class="app-titlebar-profile-icon" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+      <span class="app-titlebar-profile-label" id="adminUserLabel">me</span>
+      <span class="app-titlebar-profile-chevron" aria-hidden="true"><svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>
+    </button>
     <button class="app-titlebar-hamburger has-tooltip has-tooltip--bottom" id="btnHamburger" onclick="toggleMobileSidebar()" type="button" data-tooltip="Menu" aria-label="Menu">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
   </button>
@@ -152,6 +167,10 @@
     </svg>
   </button>
 </header>
+<div class="admin-viewing-banner" id="adminViewingBanner" hidden>
+  <span class="admin-viewing-label" id="adminViewingLabel"></span>
+  <button type="button" class="admin-viewing-back" onclick="adminUserSwitchToOwn()">Back to my view</button>
+</div>
 <div class="layout">
   <nav class="rail" aria-label="Primary navigation">
     <button class="rail-btn nav-tab active has-tooltip" data-panel="chat" onclick="switchPanel('chat',{fromRailClick:true})" data-tooltip="Chat" data-i18n-title="tab_chat" aria-label="Chat"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>
@@ -1837,6 +1856,7 @@
 <script src="static/onboarding.js?v=__WEBUI_VERSION__" defer></script>
 <script src="static/boot.js?v=__WEBUI_VERSION__" defer></script>
 <script src="static/outline.js?v=__WEBUI_VERSION__" defer></script>
+<script src="static/admin_user.js?v=__WEBUI_VERSION__" defer></script>
 
 <!-- Kanban: create/rename board modal — used for both flows. -->
 <div class="kanban-modal-overlay" id="kanbanBoardModal" hidden onclick="if(event.target===this)closeKanbanBoardModal()">
@@ -1964,5 +1984,6 @@
   <div id="outlinePanel"></div>
 </div>
 <div class="profile-dropdown" id="profileDropdown"></div>
+<div class="profile-dropdown" id="adminUserDropdown"></div>
 </body>
 </html>

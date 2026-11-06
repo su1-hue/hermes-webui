@@ -1,0 +1,294 @@
+# Hermes — Authentik SSO + Per-User Isolation
+
+Date: 2026-10-31
+Scope: Hermes WebUI at `https://12363.vr2.in` (repo `/home/realmont/services/hermes-webui`,
+agent `/home/realmont/services/hermes-agent`, upstream `NousResearch/hermes-webui` v0.52.544).
+
+---
+
+## 1. Data inventory (what exists and where it is stored)
+
+### 1.1 Process / runtime
+
+| Item | Value |
+|---|---|
+| Entry | `bootstrap.py` → `server.py` (Python 3 stdlib `http.server`, no framework) |
+| Listen | `0.0.0.0:12363` (Cloudflare tunnel `gx10-01` → `12363.vr2.in`) |
+| Service mgmt | `agentia.sh start|stop|status 12363` (registry: `_git_Agentia-OS/agentia.json`, entry `hermes`); auto-boot via user unit `hermes-webui.service` |
+| Log | `/tmp/hermes-webui.log` |
+| AI provider | local vLLM `agentia-max` at `http://127.0.0.1:45674/v1` (from `~/.hermes/config.yaml`) |
+| Gateway | `hermes-gateway.service` on `127.0.0.1:8642` (API key in `~/.hermes/.env`). Chat bridge **off** (`gateway.bridge.enabled: false`) → all chat runs **in-process** per request |
+
+### 1.2 Storage layout (all under `~/.hermes`)
+
+| Data | Location | Profile-scoped? |
+|---|---|---|
+| Agent home (default user) | `~/.hermes/` | **this is the "default" profile** |
+| Named profiles | `~/.hermes/profiles/<name>/` (name must match `^[a-z0-9][a-z0-9_-]{0,63}$`) | yes — one dir per profile |
+| Chat sessions + messages | `<profile>/state/` (per-profile state DB, `api/models.py::_active_state_db_path`) | yes |
+| Tasks | `<profile>/state/` (same state DB) | yes |
+| Memory | `<profile>/memories/` (+ `memory/` files) | yes |
+| Workspace (files, uploads, agent file tools) | `<profile>/workspace/` (agent CWD for file/shell tools) | yes |
+| Cron / scheduled jobs | `<profile>/cron/` (state DB + `api/crons`) | yes |
+| Skills | `<profile>/skills/` | yes |
+| Agent config (model, providers) | `<profile>/config.yaml` (fallback `~/.hermes/config.yaml`) | yes |
+| CLI sessions (tmux) | `<profile>/cli-sessions/` (tracked via `profile` column in state DB) | yes |
+| Kanban board | `<profile>/kanban.db` via `api/kanban_bridge.py` | yes |
+| WebUI UI settings | `~/.hermes/webui/settings.json` — **global** (shared UI prefs: theme, language, provider forms). No per-user secrets; accepted as shared, documented |
+| WebUI auth sessions | `~/.hermes/webui/.sessions.json` (0600, signed HMAC cookie) | global by design (auth layer) |
+| WebUI session sidecars | `~/.hermes/webui/sessions/` | global |
+
+Per-request profile resolution (`api/profiles.py`):
+`get_active_profile_name()` → thread-local set by `server.py` from the **signed**
+`hermes_profile` cookie (`api/helpers.py::get_profile_cookie`, verified against the
+session token when auth is enabled) → else `"default"`.
+`get_active_hermes_home()` maps the active profile to its home dir;
+`_resolve_profile_home_for_name()` clamps names to the profile-ID regex so cookie
+values cannot traverse paths.
+
+### 1.3 API surface
+
+- Single dispatcher: `api/routes.py` `handle_get/handle_post/handle_put/handle_patch/handle_delete`
+  (≈35k lines; `if parsed.path == ...` chains).
+- Central auth gate: `server.py::do_GET/_handle_write` → `api/auth.py::check_auth_or_close`
+  → `check_auth`. Public without auth: `PUBLIC_PATHS` (health, login, `/api/auth/*`,
+  `/api/auth/oidc/*`), `/share/*`, `/static/*`, `/session/static/*`.
+- Streaming: SSE (`/api/chat/stream`, `/api/sse/...`) and terminal streams are long-lived
+  GETs → pass through the same `check_auth` gate. No raw WebSocket upgrades in the WebUI.
+- Profile endpoints: `GET /api/profiles`, `POST /api/profiles`, `GET /api/profile/active`,
+  `DELETE /api/profiles/<name>` (delete restricted to isolated mode).
+
+### 1.4 Sidebar sections (`static/index.html`) and their storage
+
+| Sidebar item | Data location (per profile) |
+|---|---|
+| Chats / sessions | state DB `sessions` + `messages` |
+| Projects | state DB `projects` |
+| Tasks / kanban | `kanban.db` + state DB |
+| Scheduled jobs (crons) | `cron/` + state DB |
+| Skills | `skills/` |
+| Memory | `memories/`, `memory/` |
+| Files / workspace | `workspace/` |
+| Settings | `config.yaml` (per profile) + global `~/.hermes/webui/settings.json` (UI prefs only) |
+| Terminal | tmux sessions under profile home |
+| Insights / logs | derived from state DB / `logs/` |
+| Outline / command palette / share | state DB or ephemeral |
+
+Everything the sidebar renders is resolved through the active profile's home →
+**profile isolation == full sidebar isolation**.
+
+### 1.5 Auth state before this change
+
+- No auth enabled (no password, no passkeys, no OIDC, no trusted headers).
+- App binds `0.0.0.0`; only Cloudflare tunnel exposure.
+- The upstream code already ships (unused) building blocks:
+  - native OIDC code+PKCE flow with JWKS verification, issuer/aud/nonce/exp checks,
+    mandatory groups allowlist (`api/auth_oidc.py`);
+  - HMAC-signed, **session-bound** profile cookie (`sign_profile_cookie_value` /
+    `verify_profile_cookie_value`, `build_profile_cookie`);
+  - `bound_profile` on auth sessions + `check_auth` enforcement
+    (`trusted_session_allows_active_profile`);
+  - per-user profile store (`api/profiles.py::create_profile`).
+
+**Gap:** the OIDC callback created an *anonymous* session — no identity → profile
+binding, no admin concept, no auto-redirect, no admin switcher.
+
+---
+
+## 2. Design decisions
+
+1. **User ↔ profile binding at OIDC callback.**
+   Identity key = Authentik `sub` (stable); display = email.
+   - `su1@vr2.in` (or member of `hermes-admins`) → profile `default`
+     (owns all legacy data; nothing migrated, nothing lost).
+   - Everyone else → profile `<sanitized-email-localpart>-<sha256(sub)[:6]>`,
+     auto-created on first login (`create_profile`).
+   - Session record: `auth_type=oidc`, `username=email`, `bound_profile=<slug>`,
+     `admin=true|false`, `sub`, `groups`.
+   - Server sets the **signed** `hermes_profile` cookie bound to the session token.
+
+2. **Enforcement in one place** — `check_auth` (runs on every GET/POST/PUT/PATCH/DELETE,
+   including SSE upgrades):
+   - no valid session → 302 to `/api/auth/oidc/start?next=…` (pages) or 401 (API);
+   - session bound to profile P: active profile must equal P, else 403
+     (existing `trusted_session_allows_active_profile` hook);
+   - admin sessions (`admin=true`) may address **any** existing profile (switcher);
+   - profile cookie must be signed for this session (existing
+     `verify_profile_cookie_value`) → header/cookie forgery returns the caller to
+     their own profile (unsigned value ignored).
+   - The current user always comes from the server session, never client input.
+
+3. **Authentik side** (created via API, not by hand):
+   - Application **Hermes**, slug `hermes`; provider OAuth2 **confidential**;
+     scopes `openid profile email groups`;
+     redirect URI `https://12363.vr2.in/api/auth/oidc/callback` (exact match);
+     default self-signed RS256 signing key.
+   - Groups `hermes-admins` (su1@vr2.in) and `hermes-users` (regular users).
+   - Application access policy: only members of those groups may use the app
+     (everyone else denied by Authentik itself).
+   - Hermes additionally enforces a groups allowlist
+     (`allow_claim=groups`, `allow_values=hermes-users,hermes-admins`) —
+     defense in depth, required by the native OIDC module.
+   - Issuer: `https://12390.vr2.in/application/o/hermes/`
+
+4. **Admin view** (only `su1@vr2.in` / `hermes-admins`):
+   - `GET /api/admin/users` — user registry (`~/.hermes/webui/users.json`), profile
+     list, active profile.
+   - `POST /api/admin/switch {profile}` — re-signs the profile cookie for the
+     chosen profile; frontend reloads and shows a "Viewing as <user>" banner.
+     Non-admins: 403 on all `/api/admin/*`.
+   - Every admin cross-profile switch is appended to `~/.hermes/webui/audit.log`
+     (JSON lines: ts, actor email, from/to profile).
+
+5. **Infra / proxy:**
+   - `HERMES_WEBUI_SECURE=1` → Secure cookies + https redirect URIs (app sits behind
+     Cloudflare → cloudflared; tunnel terminates TLS).
+   - Only the Hermes service is restarted. No tunnel/Cloudflare changes
+     (`12363.vr2.in` already routed).
+
+6. **Legacy data:** stays in profile `default`; admin is bound to it → requirement (g)
+   satisfied without a migration.
+
+---
+
+## 3. Env vars (in `services/hermes-webui/.env`, chmod 600)
+
+| Var | Value |
+|---|---|
+| `HERMES_WEBUI_OIDC_ISSUER` | `https://12390.vr2.in/application/o/hermes/` |
+| `HERMES_WEBUI_OIDC_CLIENT_ID` | *(generated by Authentik, in .env only)* |
+| `HERMES_WEBUI_OIDC_CLIENT_SECRET` | *(generated by Authentik, in .env only)* |
+| `HERMES_WEBUI_OIDC_SCOPES` | `openid profile email groups` |
+| `HERMES_WEBUI_OIDC_REDIRECT_URI` | `https://12363.vr2.in/api/auth/oidc/callback` |
+| `HERMES_WEBUI_OIDC_ALLOW_CLAIM` | `groups` |
+| `HERMES_WEBUI_OIDC_ALLOW_VALUES` | `hermes-users,hermes-admins` |
+| `HERMES_WEBUI_SECURE` | `1` |
+
+Session signing key: auto-generated by the WebUI (stored with state dir, 0600).
+
+---
+
+## 4. Files changed / backups
+
+| File | Change | Backup |
+|---|---|---|
+| `.env` (chmod 600, git-ignored) | OIDC `ISSUER`/`CLIENT_ID`/`CLIENT_SECRET`/`SCOPES`/`REDIRECT_URI`/`ALLOW_CLAIM=groups`/`ALLOW_VALUES` + `HERMES_WEBUI_SECURE=1` | `.env.bak.2026-10-31` |
+| `api/routes.py` | OIDC callback identity binding (`sub`/email/groups → admin); auto-create profile on first login; admin-only `/api/admin/users` + `/api/admin/switch` (with audit log); per-user `/api/profiles` visibility (non-admin → bound profile only, `single_profile_mode`); session-visibility guards (cross-profile ID access → 404/409); OIDC auto-redirect in `check_auth` | `api/routes.py.bak.2026-10-31`, `api/routes.py.bak2.2026-11-01` |
+| `api/auth.py` | non-admin profile pinning (thread-local) in `ensure_trusted_auth_session`; admin allowance in `trusted_session_allows_active_profile`; OIDC session field helper (`bound_profile`) | `api/auth.py.bak.2026-10-31`, `api/auth.py.bak2.2026-11-01` |
+| `api/auth_oidc.py` | outbound OIDC requests send a non-bot User-Agent (Cloudflare **1010** fix — discovery/JWKS/token fetches were 403) | `api/auth_oidc.py.bak2.2026-11-01` |
+| `static/index.html` | admin switcher `<script>` + topbar mount point | `static/index.html.bak.2026-10-31`, `static/index.html.bak2.2026-11-01` |
+| `static/admin_user.js` | **new** — admin user switcher UI ("Viewing as <user>" banner) | — (new file) |
+| `HERMES_ISOLATION_NOTES.md` | **new** — this document | — (new file) |
+
+> Backups: `.bak.2026-10-31` = original upstream/pre-SSO state; `.bak2.2026-11-01` = state just
+> before the Step 7 (testing) session. Both kept for rollback. Group allowlist enforcement
+> (`_enforce_allowlist`) was already in upstream `auth_oidc.py`; we only set `ALLOW_CLAIM`/
+> `ALLOW_VALUES` in `.env`.
+
+---
+
+## 5. How to add a new user (Authentik)
+
+1. Admin console → `https://12390.vr2.in/if/admin/` → Directory → Users → create user
+   (or import/SCIM).
+2. Add the user to the **`hermes-users`** group (Groups → hermes-users → Members).
+   Add to **`hermes-admins`** only for operators who need the admin view.
+3. Done — on first login the Hermes profile is auto-created; no other step needed.
+
+Remove access: remove the group membership (user is then denied at Authentik and the
+existing Hermes sessions keep working until logout/expiry — revoke by deleting the
+profile's directory only if data must be destroyed).
+
+---
+
+## 6. Test plan results
+
+Run: **2026-11-01**, live HTTP against `http://127.0.0.1:12363`, harness `/tmp/hermes_isolation_test.py`.
+**Result: 33/33 checks PASS.** Machine-readable results: `/tmp/hermes_isolation_results.json`.
+
+Method notes:
+- No browser automation is available, so logins were simulated with **minted server sessions**
+  (byte-equivalent to what the real OIDC callback mints: signed cookie + session record + `bound_profile`).
+  The production path is unaffected — real logins create sessions via `create_session()` in the callback.
+- **Gotcha:** the session store is an in-memory module global loaded once at process start
+  (`api/auth.py:221 _sessions = _load_sessions()`). Sessions written to `.sessions.json` *after* startup
+  are invisible to the running server, and any server-side save rewrites the file from memory.
+  Therefore the sequence **mint → restart → test** is required. (Test-harness constraint, not a deployment bug.)
+- Test users (Authentik): `su1@vr2.in` (pk 4, `hermes-admins`+`hermes-users`), `hermes-user-b@vr2.in`
+  (pk 7, `hermes-users`), `hermes-deny@vr2.in` (pk 8, no groups).
+- **Post-test cleanup (2026-11-01):** the minted test sessions were revoked by **rotating the session
+  signing key** (`~/.hermes/webui/.signing_key`; the pre-rotation key is backed up as
+  `.signing_key.bak.2026-11-01`, 0600) and clearing `.sessions.json` to `{}`, then restarting. Rotation
+  makes every pre-rotation signed token fail the HMAC check before the store is consulted, so it is
+  airtight — which matters because the session store is an in-memory module global and plain file edits
+  can be lost when `agentia.sh stop` kills the short-lived `bootstrap.py` PID instead of the orphaned
+  `server.py` listener (which keeps serving with its in-memory store). Re-running this matrix requires a
+  fresh mint (tokens re-signed against the current key) → restart → test.
+
+### (a) Unauthenticated access — 2/2 PASS
+| # | Check | Result |
+|---|---|---|
+| a1 | no cookie → `/api/auth/status` reports `logged_in:false` | PASS |
+| a2 | no cookie → `/api/sessions` → **401** | PASS |
+
+### (b) user_b isolated empty workspace, creates own data — 7/7 PASS
+| # | Check | Result |
+|---|---|---|
+| b1 | `/api/auth/status`: `is_admin:false`, bound=`hermes-user-b`, user=`hermes-user-b@vr2.in` | PASS |
+| b2 | `/api/profiles`: **only** `hermes-user-b`, `single_profile_mode:true` | PASS |
+| b3 | `/api/sessions`: empty (0) | PASS |
+| b4 | `/api/memory` pre-write: memory+user empty; SOUL.md is own seeded default path | PASS |
+| b5 | `POST /api/memory/write` → writes to `profiles/hermes-user-b/memories/MEMORY.md` | PASS |
+| b6 | re-read `/api/memory` → own marker present | PASS |
+| b7 | `/api/profile/active` → path under `profiles/hermes-user-b` | PASS |
+
+### (c) Cross-access blocked for user_b — 7/7 PASS
+| # | Check | Result |
+|---|---|---|
+| c1 | forged `hermes_profile=default` cookie → **still pinned** to `hermes-user-b` | PASS |
+| c1b | forged cookie → reads B's memory + own SOUL path (pin holds) | PASS |
+| c2 | `POST /api/profile/switch default` → **403** "Profile is bound to the current session" | PASS |
+| c3 | `GET /api/admin/users` → **403** | PASS |
+| c4 | `switch` to traversal name → **404**, active stays `hermes-user-b` | PASS |
+| c4b | traversal profile cookie → rejected, active stays `hermes-user-b` | PASS |
+| c5 | reading su1 session `8dd3db88…` → **409** `session_profile_mismatch` (not 200) | PASS |
+
+### (d) su1 (admin) sees all + switches — 6/6 PASS
+| # | Check | Result |
+|---|---|---|
+| d1 | `/api/profiles`: sees ALL (`default`,`hermes-user-b`), `single_profile_mode:false` | PASS |
+| d2 | `GET /api/admin/users`: `admin:true`, lists su1 + user_b (registry + profiles) | PASS |
+| d3 | `POST /api/admin/switch hermes-user-b` → ok + re-issued profile cookie | PASS |
+| d4 | switched → reads B's memory (marker), active=`hermes-user-b` | PASS |
+| d5 | `POST /api/admin/switch default` → ok (back to own) | PASS |
+| d6 | `audit.log` records 2 `switch` events, actor `su1@vr2.in` | PASS |
+
+### (e) OIDC group allowlist — 4/4 PASS
+| # | Check | Result |
+|---|---|---|
+| e1 | `groups=[]` → **403** "OIDC identity is not allowed" | PASS |
+| e2 | `groups=[hermes-users]` → allowed (200) | PASS |
+| e3 | `groups=[hermes-admins]` → allowed (200) | PASS |
+| e4 | `groups=[random-group]` → **403** | PASS |
+
+### (g) Legacy data intact, owned by su1 — 3/3 PASS
+| # | Check | Result |
+|---|---|---|
+| g1 | su1 SOUL.md (legacy) intact + unchanged (len 663) | PASS |
+| g2 | su1 legacy session `8dd3db88…` intact, owned by `default` | PASS |
+| g3 | on-disk: legacy SOUL.md in `default` home; user_b has its **own separate** SOUL.md (distinct inode) | PASS |
+
+### (f) Logout — 4/4 PASS (run last, destructive)
+| # | Check | Result |
+|---|---|---|
+| f1 | user_b `POST /api/auth/logout` → `{ok:true}` | PASS |
+| f2 | after logout → `/api/auth/status` `logged_in:false` | PASS |
+| f3 | after logout → `/api/sessions` → **401** (token not reusable) | PASS |
+| f4 | su1 session unaffected by user_b logout (still logged in) | PASS |
+
+### Known non-boundaries (by design, documented)
+- `/api/workspaces` reports the same config-level workspace path for all users — it is a display/config
+  value, **not** the isolation boundary. Isolation is enforced at the profile home path (pinned per user),
+  which covers chat sessions, memory, tasks, and files.
+- Seeded defaults (SOUL.md, bundled skills) are byte-identical across freshly-created profiles; the
+  isolation boundary is the home *path*, not the default *content*.

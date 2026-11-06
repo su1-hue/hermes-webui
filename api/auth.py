@@ -707,18 +707,26 @@ def verify_password(plain: str) -> bool:
     return False
 
 
-def create_session(*, auth_type: str | None = None, username: str | None = None, bound_profile: str | None = None) -> str:
-    """Create a new auth session. Returns signed cookie value."""
+def create_session(*, auth_type: str | None = None, username: str | None = None, bound_profile: str | None = None, extra: dict | None = None) -> str:
+    """Create a new auth session. Returns signed cookie value.
+
+    ``extra`` carries additional server-side per-session identity fields (e.g.
+    OIDC ``admin``/``sub``/``groups``). They are persisted with the record and
+    surfaced by ``get_session_info`` for the central auth gate, but are never
+    returned to the client.
+    """
     token = secrets.token_hex(32)
     expiry = time.time() + _resolve_session_ttl()
     record: float | dict
-    if any(value is not None for value in (auth_type, username, bound_profile)):
+    if any(value is not None for value in (auth_type, username, bound_profile)) or extra:
         record = {
             'expiry': expiry,
             'auth_type': auth_type,
             'username': username,
             'bound_profile': bound_profile,
         }
+        if extra:
+            record.update(extra)
     else:
         record = expiry
     with _SESSIONS_LOCK:
@@ -1007,6 +1015,15 @@ def ensure_trusted_auth_session(handler) -> dict | None:
     cookie_value = parse_cookie(handler)
     info = get_session_info(cookie_value) if cookie_value and verify_session(cookie_value) else None
     if info and info.get('auth_type') != 'trusted':
+        # Identity-bound (OIDC) non-admin sessions are pinned to the profile the
+        # server recorded at login: force the request profile and re-issue the
+        # signed profile cookie when the client's copy is missing/stale, mirroring
+        # the trusted-header path. The bound profile comes from the server session,
+        # never the client, so this cannot widen access. Admin sessions are
+        # intentionally NOT pinned — their active profile is whatever their
+        # (session-verified) profile cookie selects, which is how the switcher works.
+        if info.get('bound_profile') and not info.get('admin'):
+            _apply_trusted_session_profile(handler, info['bound_profile'], cookie_value)
         return _remember_trusted_auth_session(handler, info)
     if not is_trusted_auth_enabled():
         if info:
@@ -1045,6 +1062,13 @@ def ensure_trusted_auth_session(handler) -> dict | None:
 
 def trusted_session_allows_active_profile(info: dict | None) -> bool:
     if not info:
+        return True
+    # Admin sessions (OIDC identity in the hermes-admins group / operator email)
+    # may address any existing profile via the admin switcher. The profile cookie
+    # is still verified against THIS session's token (verify_profile_cookie_value),
+    # so an admin cannot forge or reach a profile that does not exist. Non-admin
+    # sessions remain strictly pinned to their bound_profile below.
+    if info.get('admin'):
         return True
     return _request_profile_matches_bound(str(info.get('bound_profile') or '') or None)
 
@@ -1263,6 +1287,21 @@ def check_auth(handler, parsed) -> bool:
         handler.wfile.write(body)
     else:
         handler.send_response(302)
+        # SSO: when native OIDC login is configured, an unauthenticated page load
+        # goes straight to the authorization-code flow instead of the password
+        # login page. The original path is carried through as ?next= so the user
+        # lands back where they were after signing in. /api/auth/oidc/start is in
+        # PUBLIC_PATHS, so this redirect cannot loop back into check_auth.
+        if is_oidc_auth_enabled():
+            import urllib.parse as _urlparse
+            _path_with_query = parsed.path or '/'
+            if parsed.query:
+                _path_with_query += '?' + parsed.query
+            _next = _urlparse.quote(_path_with_query, safe='/')
+            handler.send_header('Location', '/api/auth/oidc/start?next=' + _next)
+            handler.send_header('Content-Length', '0')
+            handler.end_headers()
+            return False
         # Pass the original path as ?next= so login.js redirects back after auth.
         # SECURITY/CORRECTNESS: the inner `?` and `&` MUST be percent-encoded
         # when stuffed into the outer `?next=` parameter, otherwise:
