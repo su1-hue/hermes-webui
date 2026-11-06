@@ -1,6 +1,7 @@
 import copy
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -29,6 +30,11 @@ _PENDING_TTL_SECONDS = 600
 _MAX_PENDING_FLOWS = 128
 _CLOCK_SKEW_SECONDS = 60
 _CACHE_TTL_SECONDS = 300
+
+# Cloudflare (fronting the OIDC issuer) rejects the default "Python-urllib"
+# User-Agent with error 1010, so outbound OIDC requests must send a
+# non-bot signature or discovery/JWKS/token fetches fail with HTTP 403.
+_OIDC_USER_AGENT = "HermesWebUI-OIDC/1.0 (server-side auth-code flow)"
 
 _pending_lock = threading.Lock()
 _pending_flows: dict[str, dict[str, Any]] = {}
@@ -156,6 +162,7 @@ def complete_authorization_code_flow(
         issuer=cfg["issuer"],
         nonce=pending["nonce"],
         jwks_uri=str(discovery.get("jwks_uri") or "").strip(),
+        client_secret=cfg.get("client_secret") or "",
     )
     _enforce_allowlist(
         claims,
@@ -455,7 +462,10 @@ def _fetch_json(url: str) -> dict[str, Any]:
     _validate_outbound_oidc_url(url)
     req = urllib.request.Request(
         url,
-        headers={"Accept": "application/json"},
+        headers={
+            "Accept": "application/json",
+            "User-Agent": _OIDC_USER_AGENT,
+        },
     )
     try:
         with _oidc_opener().open(req, timeout=10) as resp:
@@ -480,6 +490,7 @@ def _post_form_json(
     request_headers = {
         "Accept": "application/json",
         "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": _OIDC_USER_AGENT,
     }
     if headers:
         request_headers.update(headers)
@@ -495,11 +506,58 @@ def _post_form_json(
                 resp.read().decode("utf-8"),
                 parse_constant=_reject_non_finite_json_constant,
             )
-    except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+    except urllib.error.HTTPError as exc:
+        logger.warning(
+            "OIDC token endpoint returned HTTP %s during code exchange",
+            exc.code,
+            exc_info=True,
+        )
+        detail = _oauth_error_detail(exc)
+        if detail:
+            raise OIDCAuthError(
+                f"OIDC token endpoint rejected the code exchange: {detail}",
+                status_code=502,
+            ) from exc
+        raise OIDCAuthError(
+            "Failed to exchange the OIDC authorization code "
+            f"(token endpoint returned HTTP {exc.code})",
+            status_code=502,
+        ) from exc
+    except urllib.error.URLError as exc:
+        logger.warning(
+            "OIDC token endpoint unreachable during code exchange: %s", exc.reason
+        )
         raise OIDCAuthError("Failed to exchange the OIDC authorization code", status_code=502) from exc
     except (json.JSONDecodeError, ValueError) as exc:
         raise OIDCAuthError("OIDC token endpoint returned invalid JSON", status_code=502) from exc
     return payload if isinstance(payload, dict) else {}
+
+
+def _oauth_error_detail(exc: urllib.error.HTTPError) -> str | None:
+    """Extract RFC 6749 error fields from a token-endpoint error body.
+
+    Token endpoints answer failures with a small JSON object
+    ({"error": ..., "error_description": ...}). Those fields are
+    provider-generated diagnostics and never contain the client secret or
+    the authorization code, so they are safe to surface in logs and in the
+    login response.
+    """
+    try:
+        body = exc.read(4096)
+    except Exception:
+        return None
+    try:
+        data = json.loads(body.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    error = str(data.get("error") or "").strip()
+    description = str(data.get("error_description") or "").strip()
+    if not error and not description:
+        return None
+    text = f"{error}: {description}" if error and description else (error or description)
+    return text[:300]
 
 
 def _oidc_opener() -> urllib.request.OpenerDirector:
@@ -561,6 +619,13 @@ def _reject_non_finite_json_constant(value: str):
     raise ValueError(f"OIDC JSON contained unsupported constant: {value}")
 
 
+_HS_ALGORITHMS = {
+    "HS256": hashlib.sha256,
+    "HS384": hashlib.sha384,
+    "HS512": hashlib.sha512,
+}
+
+
 def _validate_id_token(
     token: str,
     *,
@@ -568,20 +633,32 @@ def _validate_id_token(
     issuer: str,
     nonce: str,
     jwks_uri: str,
+    client_secret: str = "",
 ) -> dict[str, Any]:
     header, claims, signed, signature = _parse_jwt(token)
     alg = str(header.get("alg") or "").strip()
     if not alg or alg == "none":
         raise OIDCAuthError("OIDC id_token uses an unsupported signing algorithm")
-    jwks = _get_jwks_document(jwks_uri)
-    try:
-        public_key = _select_public_key(jwks, header)
-    except OIDCAuthError as exc:
-        if "did not contain the signing key" not in str(exc):
-            raise
-        jwks = _get_jwks_document(jwks_uri, force_refresh=True)
-        public_key = _select_public_key(jwks, header)
-    _verify_jwt_signature(public_key, alg, signed, signature)
+    if alg in _HS_ALGORITHMS:
+        # A provider without an asymmetric signing key (e.g. an authentik
+        # OAuth2 provider with no signing key configured) signs the id_token
+        # with an HS* algorithm keyed on the client secret, and its JWKS is
+        # then empty. The client secret is the shared key this client already
+        # holds for client authentication, so verifying against it is the
+        # spec-compliant check for a confidential client (OpenID Connect
+        # Core, "ID Token Cryptographic Details"). Every registered-claim
+        # check below (iss/aud/azp/exp/nbf/iat/nonce) still applies.
+        _verify_hmac_signature(alg, client_secret, signed, signature)
+    else:
+        jwks = _get_jwks_document(jwks_uri)
+        try:
+            public_key = _select_public_key(jwks, header)
+        except OIDCAuthError as exc:
+            if "did not contain the signing key" not in str(exc):
+                raise
+            jwks = _get_jwks_document(jwks_uri, force_refresh=True)
+            public_key = _select_public_key(jwks, header)
+        _verify_jwt_signature(public_key, alg, signed, signature)
     _validate_registered_claims(claims, client_id=client_id, issuer=issuer, nonce=nonce)
     if not str(claims.get("sub") or "").strip():
         raise OIDCAuthError("OIDC id_token did not include a subject")
@@ -671,6 +748,22 @@ def _jwk_to_public_key(jwk: dict[str, Any]):
         y = _int_from_b64u(jwk.get("y"))
         return ec.EllipticCurvePublicNumbers(x, y, curve).public_key()
     raise OIDCAuthError(f"Unsupported OIDC key type: {kty}", status_code=502)
+
+
+def _verify_hmac_signature(
+    alg: str, client_secret: str, signed: bytes, signature: bytes
+) -> None:
+    if not client_secret:
+        raise OIDCAuthError(
+            "OIDC id_token is signed with a symmetric algorithm but no client "
+            "secret is configured to verify it",
+            status_code=502,
+        )
+    digest = hmac.new(
+        client_secret.encode("utf-8"), signed, _HS_ALGORITHMS[alg]
+    ).digest()
+    if not hmac.compare_digest(digest, signature):
+        raise OIDCAuthError("OIDC id_token signature verification failed")
 
 
 def _verify_jwt_signature(public_key, alg: str, signed: bytes, signature: bytes) -> None:

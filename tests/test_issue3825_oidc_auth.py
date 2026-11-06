@@ -469,6 +469,127 @@ def test_validate_id_token_refetches_jwks_once_on_key_miss(monkeypatch):
     assert claims["sub"] == "user-123"
     assert fetches == [jwks_uri]
 
+def _signed_hs256_jwt(secret, header, claims):
+    import hashlib
+    import hmac
+
+    import api.auth_oidc as auth_oidc
+
+    header_b64 = auth_oidc._b64u(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    claims_b64 = auth_oidc._b64u(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    signed = f"{header_b64}.{claims_b64}".encode("ascii")
+    digest = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).digest()
+    return f"{header_b64}.{claims_b64}.{auth_oidc._b64u(digest)}"
+
+_HS256_CLAIMS = {
+    "iss": "https://issuer.example",
+    "aud": "webui-client",
+    "exp": 32503680000,
+    "nonce": "nonce-token",
+    "sub": "user-123",
+}
+
+
+def test_validate_id_token_accepts_hs256_id_token_keyed_on_client_secret(monkeypatch):
+    """An authentik provider without a signing key signs the id_token with
+    HS256 keyed on the client secret and serves an empty JWKS; a confidential
+    client verifies against the secret it already holds for client
+    authentication (OpenID Connect Core, ID Token Cryptographic Details)."""
+    import api.auth_oidc as auth_oidc
+
+    token = _signed_hs256_jwt("provider-secret", {"alg": "HS256"}, dict(_HS256_CLAIMS))
+    jwks_calls = []
+    monkeypatch.setattr(
+        auth_oidc,
+        "_get_jwks_document",
+        lambda _jwks_uri, **_kwargs: jwks_calls.append(_jwks_uri) or {"keys": []},
+    )
+
+    claims = auth_oidc._validate_id_token(
+        token,
+        client_id="webui-client",
+        issuer="https://issuer.example",
+        nonce="nonce-token",
+        jwks_uri="https://issuer.example/jwks",
+        client_secret="provider-secret",
+    )
+
+    assert claims["sub"] == "user-123"
+    assert jwks_calls == []
+
+
+def test_validate_id_token_rejects_hs256_id_token_with_wrong_secret(monkeypatch):
+    import api.auth_oidc as auth_oidc
+    from api.auth_oidc import OIDCAuthError
+
+    token = _signed_hs256_jwt("provider-secret", {"alg": "HS256"}, dict(_HS256_CLAIMS))
+
+    with pytest.raises(OIDCAuthError, match="signature verification failed"):
+        auth_oidc._validate_id_token(
+            token,
+            client_id="webui-client",
+            issuer="https://issuer.example",
+            nonce="nonce-token",
+            jwks_uri="https://issuer.example/jwks",
+            client_secret="stale-secret",
+        )
+
+
+def test_validate_id_token_rejects_hs256_id_token_without_configured_secret(monkeypatch):
+    import api.auth_oidc as auth_oidc
+    from api.auth_oidc import OIDCAuthError
+
+    token = _signed_hs256_jwt("provider-secret", {"alg": "HS256"}, dict(_HS256_CLAIMS))
+
+    with pytest.raises(OIDCAuthError) as excinfo:
+        auth_oidc._validate_id_token(
+            token,
+            client_id="webui-client",
+            issuer="https://issuer.example",
+            nonce="nonce-token",
+            jwks_uri="https://issuer.example/jwks",
+            client_secret="",
+        )
+
+    assert excinfo.value.status_code == 502
+    assert "symmetric" in str(excinfo.value)
+
+
+def test_post_form_json_surfaces_token_endpoint_oauth_error(monkeypatch):
+    import io
+    import urllib.error
+
+    import api.auth_oidc as auth_oidc
+    from api.auth_oidc import OIDCAuthError
+
+    body = json.dumps(
+        {
+            "error": "invalid_client",
+            "error_description": "Client authentication failed (e.g., unknown client)",
+        }
+    ).encode("utf-8")
+    http_error = urllib.error.HTTPError(
+        "https://issuer.example/token", 400, "Bad Request", {}, io.BytesIO(body)
+    )
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            raise http_error
+
+    monkeypatch.setattr(auth_oidc, "_oidc_opener", lambda: _FakeOpener())
+
+    with pytest.raises(OIDCAuthError) as excinfo:
+        auth_oidc._post_form_json(
+            "https://issuer.example/token",
+            {"grant_type": "authorization_code", "code": "code-token"},
+        )
+
+    assert excinfo.value.status_code == 502
+    message = str(excinfo.value)
+    assert "invalid_client" in message
+    assert "Client authentication failed" in message
+
+
 def test_pending_oidc_flows_are_bounded(monkeypatch):
     import api.auth_oidc as auth_oidc
 
