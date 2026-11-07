@@ -543,6 +543,38 @@ def _session_visible_to_active_profile(session_profile, handler=None) -> bool:
     return _profiles_match(session_profile, active_profile)
 
 
+def _session_profile_gate(handler, session, sid=None) -> bool:
+    """Central per-user isolation gate for session-id endpoints (B4).
+
+    The session store is a global directory that is NOT filtered by profile, so
+    every endpoint that loads a session by id must verify it belongs to the
+    active profile — otherwise a non-admin can read or mutate another user's
+    session by guessing/learning its id (IDOR). Returns True when the session is
+    visible to the active profile (admins reach other profiles via the "switch"
+    flow, same as every other detail-load endpoint). Otherwise sends the standard
+    409 session_profile_mismatch (profile set) or 404 (no profile) and returns
+    False. Accepts a Session object, a dict, or a raw profile string.
+    """
+    if isinstance(session, dict):
+        profile = session.get("profile")
+    elif isinstance(session, str):
+        profile = session
+    else:
+        profile = getattr(session, "profile", None)
+    if _session_visible_to_active_profile(profile, handler):
+        return True
+    if profile:
+        j(handler, {
+            "error": "Session belongs to a different profile",
+            "code": "session_profile_mismatch",
+            "session_id": sid,
+            "profile": profile,
+        }, status=409)
+    else:
+        bad(handler, "Session not found", 404)
+    return False
+
+
 def _project_workspaces(proj) -> list:
     """Return a project's bound workspace paths (multi-value canonical form).
 
@@ -10343,6 +10375,9 @@ def _load_branch_source_or_refuse(handler, sid: str):
         if _reason == "not_claimable": bad(handler, "Read-only sessions cannot be branched from WebUI", 403); return None
         bad(handler, "Session not found", 404)
         return None
+    # B4: enforce per-user ownership before forking another user's session.
+    if not _session_profile_gate(handler, source, sid):
+        return None
     # A PERSISTED (stored) session can also be read-only (e.g. a cron-owned or
     # messaging-sourced sidecar). Apply the SAME read-only branch gate as the
     # synthesized path: allow forking only a canonical-cron read-only source
@@ -17043,6 +17078,8 @@ def handle_get(handler, parsed) -> bool:
             s = get_session(sid, metadata_only=True)
         except KeyError:
             return bad(handler, "Session not found", status=404)
+        if not _session_profile_gate(handler, s, sid):
+            return
         try:
             from api.worktrees import worktree_status_for_session
 
@@ -17079,8 +17116,14 @@ def handle_get(handler, parsed) -> bool:
         if not sid:
             return bad(handler, "Missing session_id")
         try:
+            s = get_session(sid, metadata_only=True)
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        if not _session_profile_gate(handler, s, sid):
+            return
+        try:
             from api.session_ops import session_status
-            _clear_stale_stream_state(get_session(sid, metadata_only=True))
+            _clear_stale_stream_state(s)
             return j(handler, session_status(sid))
         except KeyError:
             return bad(handler, "Session not found", 404)
@@ -18898,6 +18941,8 @@ def handle_post(handler, parsed) -> bool:
             return bad(handler, "Session not found", 404)
         except PermissionError:
             return bad(handler, "Read-only imported sessions cannot regenerate titles", 403)
+        if not _session_profile_gate(handler, s, sid):
+            return
         next_title, reason, raw_preview = generate_session_title_for_session(s, prefer_latest=prefer_latest)
         if not next_title:
             # The 422 body is rendered verbatim in the sidebar toast, so map
@@ -18988,6 +19033,8 @@ def handle_post(handler, parsed) -> bool:
             s = get_session(sid)
         except KeyError:
             return bad(handler, "Session not found", 404)
+        if not _session_profile_gate(handler, s, sid):
+            return
         with _get_session_agent_lock(sid):
             s.enabled_toolsets = toolsets
             s.save()
@@ -19336,6 +19383,8 @@ def handle_post(handler, parsed) -> bool:
             s = get_session(sid, metadata_only=True)
         except KeyError:
             return bad(handler, "Session not found", status=404)
+        if not _session_profile_gate(handler, s, sid):
+            return
         force = bool(body.get("force", False))
         try:
             from api.worktrees import remove_worktree_for_session
@@ -19371,6 +19420,21 @@ def handle_post(handler, parsed) -> bool:
         except Exception:
             logger.debug("Failed to resolve profile for deleted session %s", sid, exc_info=True)
             event_profile = None
+        # G1 (per-user isolation): the session store is a global directory that is
+        # NOT filtered by profile, so ownership must be enforced per endpoint. A
+        # non-admin may only delete sessions belonging to their own (active)
+        # profile; admins reach other profiles via the admin "switch" flow, same
+        # as every other detail-load session endpoint. Without this check any
+        # authenticated non-admin could delete another user's session by id (IDOR).
+        if not _session_visible_to_active_profile(event_profile, handler):
+            if event_profile:
+                return j(handler, {
+                    "error": "Session belongs to a different profile",
+                    "code": "session_profile_mismatch",
+                    "session_id": sid,
+                    "profile": event_profile,
+                }, status=409)
+            return bad(handler, "Session not found", 404)
         try:
             p = (SESSION_DIR / f"{sid}.json").resolve()
             p.relative_to(SESSION_DIR.resolve())
@@ -19542,6 +19606,8 @@ def handle_post(handler, parsed) -> bool:
         except KeyError:
             return bad(handler, "Session not found", 404)
         sid = body["session_id"]
+        if not _session_profile_gate(handler, s, sid):
+            return
         with _get_session_agent_lock(sid):
             had_sidecar_messages = bool(s.messages or [])
             # Clear is a full truncate-to-empty: route through the SAME helper the
@@ -19635,6 +19701,8 @@ def handle_post(handler, parsed) -> bool:
             s = get_session(body["session_id"])
         except KeyError:
             return bad(handler, "Session not found", 404)
+        if not _session_profile_gate(handler, s, body["session_id"]):
+            return
         # Validate keep_count before it reaches the destructive `messages[:keep]`
         # slice. A non-numeric value would raise ValueError and surface as a
         # confusing 500; a NEGATIVE value slices as `messages[:-N]`, which
@@ -20485,6 +20553,8 @@ def handle_post(handler, parsed) -> bool:
             s = _ensure_full_session_before_mutation(body["session_id"], s)
         except KeyError:
             return bad(handler, "Session not found", 404)
+        if not _session_profile_gate(handler, s, body["session_id"]):
+            return
         pin_requested = bool(body.get("pinned", True))
         # TOCTOU guard (Opus stage-389): the count check and the pin write
         # must happen under the same lock, otherwise two parallel pin
@@ -25490,6 +25560,16 @@ def _handle_session_sse_stream(handler, parsed):
     sid = parse_qs(parsed.query).get("session_id", [""])[0]
     if not sid:
         return bad(handler, "session_id is required")
+
+    # B4: per-user isolation — a non-admin may only stream their own session's
+    # channel. Refuse BEFORE subscribing so another user's live events can never
+    # reach a foreign tab.
+    try:
+        _gate_session = get_session(sid, metadata_only=True)
+    except KeyError:
+        return bad(handler, "Session not found", 404)
+    if not _session_profile_gate(handler, _gate_session, sid):
+        return
 
     # The (re)subscribing tab reports its last-known message_count via
     # ?known_count=N so the on-subscribe self-heal can detect a server-initiated
