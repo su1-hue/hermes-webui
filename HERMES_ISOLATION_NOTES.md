@@ -292,3 +292,100 @@ Method notes:
   which covers chat sessions, memory, tasks, and files.
 - Seeded defaults (SOUL.md, bundled skills) are byte-identical across freshly-created profiles; the
   isolation boundary is the home *path*, not the default *content*.
+
+---
+
+## 2. Phase B audit — 2026-11-06 (SSO hardening: B1 inventory, B2 gaps, B3 agent-state finding)
+
+> This section supersedes the single-user test matrix above for **concurrency** claims. The matrix in
+> §"Test matrix" was validated one user at a time (mint → restart → test) and does **not** exercise two
+> logged-in users issuing agent turns simultaneously. Section 2.3 records why that matters.
+
+### 2.1 Central enforcement model (how isolation is *meant* to work)
+
+- Every non-public request passes `check_auth` → `ensure_trusted_auth_session` (`api/auth.py:1236,1012`).
+  For an OIDC non-admin session the server **pins** the request to the session's `bound_profile`
+  (stored server-side at login, `api/routes.py:16554-16576`) and re-issues a **session-HMAC-signed**
+  `hermes_profile` cookie. A forged/client-supplied profile is rejected (403) — the current user is
+  always taken from the server session, never a client param.
+- The active profile is a **thread-local** (`api/profiles.py` `get_active_profile_name()` /
+  `set_request_profile`). Per-user data resolves off it:
+  - WebUI session store: **global** dir `~/.hermes/webui/sessions/<sid>.json`, each file carrying a
+    `profile` field (`api/config.py:294 SESSION_DIR = STATE_DIR/"sessions"`; `api/models.py:6801`).
+  - Agent state: `state.db`, `memories/`, `skills/`, `workspace/`, `logs/` under the **active profile
+    home** (`api/models.py:7693 _active_state_db_path()` = `get_active_hermes_home()/"state.db"`).
+
+**Key structural fact:** the data layer does **not** filter by profile.
+`webui_session_db.list_sessions()` (`api/webui_session_db.py:95`) returns *every* session in the global
+dir. Profile scoping is applied **per-endpoint** (e.g. `/api/sessions` at `api/routes.py:17111` filters
+via `_profiles_match(s.get("profile"), active_profile)`). Therefore **any endpoint that forgets the
+check is an IDOR.** Enforcement is per-endpoint and inconsistent, not centralized. (This is the target
+of Phase B4.)
+
+### 2.2 B2 gaps found (concrete, with evidence)
+
+| # | Endpoint(s) | Gap | Evidence |
+|---|---|---|---|
+| G1 | `POST /api/session/delete` | **No profile-ownership check.** Validates `is_safe_session_id`, read-only/subagent flags, and path-traversal on the file path, but never compares the session's `profile` to the active one. Any authenticated non-admin can delete another user's session by its id. | `api/routes.py:19351-19505` (handler body has no `_profiles_match` / `_session_visible_to_active_profile`; `get_session(...)` at :19370 is used only to read `event_profile` for a log event) |
+| G2 | `Settings` panel (`GET/POST /api/settings`, `/api/default-model`, `/api/model/set`, `/api/providers*`) | **Global, not per-profile.** `SETTINGS_FILE` and model/provider config are module-level, resolved once from the global `STATE_DIR` (`~/.hermes/webui/settings.json`). Any user's change affects **all** users. | `api/config.py` `SETTINGS_FILE = _resolve_settings_file(STATE_DIR)` (module-level); handlers `api/routes.py:18701,18714,18735,18747` |
+| G3 | `Projects` panel (`/api/projects*`) | **Global** `projects.json` in the webui `STATE_DIR`, shared across users (individual project rows do carry a `profile` field and some routes check it — `api/routes.py:20984,21026,21340` — but the store and the list are not centrally scoped). | `api/config.py` `PROJECTS_FILE = STATE_DIR/"projects.json"` |
+| G4 | `Workspaces` panel (`/api/workspaces*`) | Named workspaces are an absolute-path list in a **global** `workspaces.json`; a non-admin can add a workspace pointing at any dir the OS user can reach (incl. another profile's home). Display/config value — the real boundary is the pinned home, but the list itself is shared. | `api/config.py WORKSPACES_FILE`; `api/routes.py:18160-18175` |
+| G5 | Per-endpoint (not central) session checks | The profile boundary is enforced independently in each handler; coverage is uneven (see G1). A single central guard is missing. | `_profiles_match` appears at 31 distinct call sites in `api/routes.py`; `/api/session/delete` has none |
+
+**Not yet fully audited** (research agents for these areas failed on transport errors; to be completed
+before B4): `/share/*` public-link resolution + `/api/share/revoke` ownership, SSE endpoints
+(`/api/sessions/events`, `/api/session/stream`, `/api/sessions/gateway/stream`) session-ownership
+checks, `/api/terminal/*` (tmux) per-profile scoping, `/api/workspace/upload` + extract (zip-slip /
+traversal / symlink), `todos` + `insights` + `tasks/kanban` storage & IDOR, and the `hermes-gateway`
+(`127.0.0.1:8642`) cross-user reachability.
+
+### 2.3 B3 finding — agent-state isolation is NOT airtight under concurrent multi-user load (architecture conflict)
+
+The in-process agent is isolated **per request** by swapping the **process-global**
+`os.environ['HERMES_HOME']` (plus `TERMINAL_CWD`, `HERMES_SESSION_*`) and monkey-patching module-level
+path constants — but the swap is done under a **narrow** lock and **the agent runs outside the lock**:
+
+- `api/streaming.py:405-413` (comment, verbatim): *"Per-session locks (`_agent_lock`) prevent concurrent
+  runs of the SAME session, but two DIFFERENT sessions can still interleave their `os.environ` writes.
+  This global lock serializes the env save/restore — held only briefly across the env-mutation critical
+  section, **NOT for the entire agent run**. The agent runs outside the lock."*
+- `api/streaming.py:14473-14490`: acquires `_ENV_LOCK`, sets `os.environ['HERMES_HOME'] = _profile_home`,
+  **releases the lock**, then runs the agent. The `finally` re-acquires to restore.
+- No global all-agent-run serialization lock exists (searched `_AGENT_RUN_LOCK` / global run lock — none).
+
+**Consequence:** if user A and user B each have an agent turn running at the same time, their
+process-global `HERMES_HOME` writes interleave. A turn that (or whose tools) reads
+`os.environ['HERMES_HOME']` or a module-level home constant **at call time** can resolve the *other*
+user's home and write into the other user's `state.db` / `memories/` / `cron/`. The codebase documents
+prior bugs of exactly this class (cron jobs reading process-global `HERMES_HOME` —
+`api/profiles.py:594-604`; MCP discovery loading the wrong profile's `config.yaml` — `api/streaming.py:14492-14505`;
+static skill modules requiring full-turn serialization).
+
+**Mitigation present:** a contextvars home-override (`_set_streaming_hermes_home_override`,
+`api/streaming.py:14427`) gives true per-thread isolation **only when every agent tool module is
+"dynamic-capable"** (resolves home from the context-local `get_hermes_home()`). Static/legacy modules
+fall back to the process-global env + module-global patching, which is the race-prone path.
+
+**Verdict:** per-user isolation of **WebUI-side** data (sessions list, memory file, workspace, logs) is
+enforced (with the G1–G5 endpoint gaps above). Per-user isolation of **agent-side** state
+(chat transcript in `state.db`, agent memory, scheduled cron jobs) under **concurrent** multi-user load
+is **best-effort and race-prone, not guaranteed**, because it depends on a process-global env swap that
+the agent reads outside the lock. This is the architecture conflict the brief's B3 asks me to stop and
+surface.
+
+**Options for the user (B4 design depends on this choice):**
+- **(A) Migrate all agent state resolution to the context-local override** in `hermes-agent` so no agent
+  code reads process-global `HERMES_HOME`/module globals at call time. Airtight, concurrent — but a
+  sizable, higher-risk change in the separate `hermes-agent` repo.
+- **(B) Globally serialize all agent turns** (one agent run at a time process-wide). Airtight and small,
+  but serializes chat across all users (a second user's turn waits for the first to finish).
+- **(C) Accept best-effort agent-state isolation** (current behavior) and harden only the WebUI-side
+  endpoint gaps (G1–G5). Fast and low-risk, but concurrent cross-user agent turns retain a documented
+  race window.
+
+**Decision (2026-11-06, user):** **Option A** — migrate `hermes-agent` state resolution to the
+context-local home override so no agent code reads process-global `HERMES_HOME`/module globals at call
+time (airtight AND concurrent). **Settings/Projects/Workspaces (G2–G4) stay shared/global**; only the
+definite per-user data-ownership gaps (G1 session-delete IDOR, and making session/profile checks central
+per B4) are fixed.
+
