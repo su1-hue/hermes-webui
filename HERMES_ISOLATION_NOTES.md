@@ -391,8 +391,9 @@ per B4) are fixed.
 
 ### 2.4 B2 audit completion + gap remediation (2026-11-09)
 
-> Supersedes the "Not yet fully audited" list in §2.2. All B2 areas are now audited except the
-> `hermes-gateway` cross-user check (still open — read-only, gateway process out of scope to modify).
+> Supersedes the "Not yet fully audited" list in §2.2. **All B2 areas are now audited** (the
+> `hermes-gateway` cross-user check is covered in §2.5; the gateway process itself is out of scope to
+> modify per the brief and was only inspected read-only).
 
 **Gap resolution status (from the §2.2 table):**
 
@@ -435,7 +436,36 @@ upstream in `check_auth`.
   from the session's own messages, so they inherit the session's profile scope automatically.
 - **`insights` / `terminal`.** See G6 / G7 above — both were real gaps and are now fixed.
 
-**Still open (B2):** the `hermes-gateway` (`127.0.0.1:8642`) cross-user reachability audit (read-only;
-the gateway process is out of scope to modify per the brief). Agent-state isolation under concurrent
-multi-user load is governed by the Option A decision in §2.3.
+**No remaining B2 gaps.** The last area — the `hermes-gateway` (`127.0.0.1:8642`) cross-user reachability —
+is audited in §2.5. Agent-state isolation under concurrent multi-user load is governed by the Option A
+decision in §2.3 (a separate, in-flight workstream, not a WebUI endpoint gap).
+
+### 2.5 hermes-gateway (`127.0.0.1:8642`) cross-user audit (2026-11-09, read-only)
+
+**Reachability.** The gateway is a single shared process (`hermes-gateway.service`) running
+`HERMES_HOME=/home/realmont/.hermes` (the **default/legacy** home, su1's) and binding
+**`127.0.0.1:8642` only** (confirmed via `ss`: not `0.0.0.0`). It is therefore unreachable from the
+network or from any user's browser; only the WebUI process (same host) reaches it, with the shared
+`API_SERVER_KEY`. **No direct external cross-user path exists.** In this deployment the chat bridge is
+off (`gateway.bridge.enabled: false`), so all chat runs in-process per request under the active profile's
+home; the gateway only fronts messaging platforms (Telegram/CLI/etc.) for the default home.
+
+**Every WebUI endpoint that touches the gateway is profile-scoped or shared-infra-status:**
+
+| Endpoint | What it returns / does | Cross-user? |
+|---|---|---|
+| `GET /api/gateway/status` | `_gateway_status_payload()`: the **active profile's** `<home>/sessions/sessions.json` (platforms, `session_count`) + `build_agent_health_payload()` (shared gateway `running`/`state` — an infra status, identical for all users, no user data) | **No** — session data is the caller's own profile; the rest is shared infra state |
+| `POST /api/gateway/start\|stop\|restart` | `_run_gateway_lifecycle_command` runs `hermes gateway <action>` and, **whenever the active profile ≠ `default`, appends `--profile <slug>`** — so a non-admin's action targets only their own (currently empty) profile's gateway. Only the admin (profile `default`) omits the flag and thus controls the shared gateway | **No** — a non-admin cannot start/stop/restart the shared/default gateway |
+| `SSE /api/sessions/gateway/stream` | Active when `show_cli_sessions=true` (**on** here). Sends `get_cli_sessions()` (`all_profiles=False` → active profile) then streams the **active profile's** watcher (`get_watcher()` → `_resolve_watcher_target` → `get_active_profile_name()`) | **No** — a subscriber sees only their own profile's CLI/messaging sessions |
+
+**Verdict: the gateway is NOT a cross-user data-access path in this deployment.** It is local-only, and
+each WebUI surface that reaches it is either profile-scoped (status session data, lifecycle command, SSE
+stream) or shared-infra-status (health running/state).
+
+**Minor hardening note (not a data leak, not fixed):** `POST /api/gateway/*` has no explicit admin gate;
+it relies on the `--profile <slug>` scoping to keep a non-admin from touching the shared gateway. That
+scoping is sufficient here, but an explicit admin-only gate on the lifecycle routes would be
+defense-in-depth (the shared gateway is effectively su1's). Left unchanged to avoid altering the admin's
+ability to manage the shared gateway and to stay within the "fix definite per-user data-ownership gaps"
+scope.
 
