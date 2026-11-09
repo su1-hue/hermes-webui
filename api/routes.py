@@ -14500,7 +14500,15 @@ def _handle_insights(handler, parsed) -> bool:
     else:
         idx = []
 
+    # B4 (per-user isolation): scope aggregate usage to the active profile,
+    # matching /api/sessions. Without this a non-admin sees fleet-wide token /
+    # cost / session totals that include other users' activity. The CLI (state.db)
+    # part below is already read from the active profile's own state.db.
+    active_profile = _get_active_profile_name()
+
     for entry in idx:
+        if not _profiles_match(entry.get("profile"), active_profile):
+            continue
         # One canonical timestamp (updated_at or created_at) drives BOTH
         # admission and daily attribution, so totals and the daily series
         # always describe the same window.  Interval-overlap admission
