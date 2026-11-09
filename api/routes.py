@@ -23332,6 +23332,8 @@ def _handle_terminal_start(handler, body):
         if not _embedded_terminal_gate_allows(handler):
             return bad(handler, _EMBEDDED_TERMINAL_GATE_DENIED_MESSAGE, 403)
         sid, session = _terminal_session_lookup(body)
+        if not _session_profile_gate(handler, session, sid):
+            return
         if _terminal_remote_backend_enabled():
             return j(
                 handler,
@@ -23372,6 +23374,12 @@ def _handle_terminal_input(handler, body):
         if not _embedded_terminal_gate_allows(handler):
             return bad(handler, _EMBEDDED_TERMINAL_GATE_DENIED_MESSAGE, 403)
         require(body, "session_id")
+        try:
+            _s = get_session(body["session_id"], metadata_only=True)
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        if not _session_profile_gate(handler, _s, body["session_id"]):
+            return
         data = str(body.get("data", ""))
         if len(data) > 8192:
             return bad(handler, "input too large", 413)
@@ -23391,6 +23399,12 @@ def _handle_terminal_resize(handler, body):
         if not _embedded_terminal_gate_allows(handler):
             return bad(handler, _EMBEDDED_TERMINAL_GATE_DENIED_MESSAGE, 403)
         require(body, "session_id")
+        try:
+            _s = get_session(body["session_id"], metadata_only=True)
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        if not _session_profile_gate(handler, _s, body["session_id"]):
+            return
         from api.terminal import resize_terminal
         resize_terminal(
             body["session_id"],
@@ -23411,6 +23425,12 @@ def _handle_terminal_close(handler, body):
         if not _embedded_terminal_gate_allows(handler):
             return bad(handler, _EMBEDDED_TERMINAL_GATE_DENIED_MESSAGE, 403)
         require(body, "session_id")
+        try:
+            _s = get_session(body["session_id"], metadata_only=True)
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        if not _session_profile_gate(handler, _s, body["session_id"]):
+            return
         from api.terminal import close_terminal
         closed = close_terminal(body["session_id"])
         return j(handler, {"ok": True, "closed": closed})
@@ -23425,6 +23445,12 @@ def _handle_terminal_output(handler, parsed):
     sid = qs.get("session_id", [""])[0]
     if not sid:
         return bad(handler, "session_id required")
+    try:
+        _s = get_session(sid, metadata_only=True)
+    except KeyError:
+        return bad(handler, "Session not found", 404)
+    if not _session_profile_gate(handler, _s, sid):
+        return
     from api.terminal import attach_terminal
     # EventSource automatically returns the last received SSE id on transport
     # reconnect. Seed only newer backlog entries in that case so already-rendered
