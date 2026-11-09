@@ -389,3 +389,53 @@ time (airtight AND concurrent). **Settings/Projects/Workspaces (G2–G4) stay sh
 definite per-user data-ownership gaps (G1 session-delete IDOR, and making session/profile checks central
 per B4) are fixed.
 
+### 2.4 B2 audit completion + gap remediation (2026-11-09)
+
+> Supersedes the "Not yet fully audited" list in §2.2. All B2 areas are now audited except the
+> `hermes-gateway` cross-user check (still open — read-only, gateway process out of scope to modify).
+
+**Gap resolution status (from the §2.2 table):**
+
+| # | Gap | Resolution | Commit |
+|---|---|---|---|
+| G1 | `POST /api/session/delete` IDOR | **FIXED** — central `_session_profile_gate` applied (session loaded, then profile-checked; 404/409 on mismatch) | `aef97158` |
+| G2 | Settings panel global | **Kept shared** by design (user decision 2026-11-06): global UI/model/provider config is not per-user data ownership | — (no change) |
+| G3 | Projects panel global | **Kept shared** by design (user decision 2026-11-06) | — (no change) |
+| G4 | Workspaces panel global | **Kept shared** by design (user decision 2026-11-06); the real boundary is the pinned home path | — (no change) |
+| G5 | Per-endpoint session checks (no central guard) | **FIXED** — central `_session_profile_gate` helper added and applied to every session-id endpoint that loads a session without a check | `aef97158` |
+| G6 | `/api/insights` fleet-wide aggregate | **FIXED** — the `_index.json` walk is now filtered by `_profiles_match(entry["profile"], active_profile)`, matching `/api/sessions`. Legacy/untagged rows (profile `None`) resolve to `default` | `5f17685c` |
+| G7 | `/api/terminal/*` cross-user PTY | **FIXED** — all 5 handlers (start/input/resize/close/output) run the central gate; a non-admin holding a victim's `session_id` now gets 404/409 instead of injecting PTY input (arbitrary command execution), reading output, resizing, or closing it | `4b048a34` |
+
+**Central gate (B4).** `_session_profile_gate(handler, session, sid)` (`api/routes.py:546`) is the single
+enforcement point for session-id endpoints. It reads the session's `profile` (accepts a Session object,
+dict, or raw profile string), compares it to the active profile via
+`_session_visible_to_active_profile`, and on mismatch sends the standard 409
+`session_profile_mismatch` (profile set) or 404 (no profile). Applied to: session delete, clear,
+truncate, branch, worktree remove/status, pin, title regenerate, status, the session SSE stream (gated
+*before* subscribing to the channel), toolsets, and the 5 terminal handlers. The active profile is always
+server-derived (pinned to `bound_profile` for OIDC non-admins); a forged profile cookie is rejected
+upstream in `check_auth`.
+
+**Areas audited and CONFIRMED NOT a gap (with evidence):**
+
+- **`/share/*` + `/api/share/create` + `/api/share/revoke`.** Create/revoke are profile-scoped:
+  `_resolve_share_session_pair` (`api/routes.py:6578`) enforces profile visibility and raises
+  KeyError→404 on mismatch in BOTH the happy path and the CLI fallback. The public read
+  `GET /api/share/<token>` (`api/routes.py:16707`) uses `load_share(token)` where `token` is
+  `secrets.token_urlsafe` (unguessable, case-sensitive); the response is `no-store`/`noindex`. Public by
+  design — a shared link is meant to be opened by whoever holds the token.
+- **`/api/workspace/upload` + extract (zip-slip / traversal / symlink).** `api/upload.py`
+  (`handle_upload`, `extract_archive:343`, `handle_upload_extract:482`, `handle_workspace_upload:689`)
+  all reject an invisible session via `_reject_invisible_session` (→404); path containment via
+  `is_relative_to`; the symlink/TOCTOU race is closed with `open_anchored_create_fd`
+  (`O_CREAT|O_EXCL|O_NOFOLLOW` anchored); zip-slip via `member_path.is_relative_to(dest_dir.resolve())`;
+  zip-bomb via an extracted-bytes cap + 10000-member cap. `handle_workspace_upload` resolves the
+  workspace by the *session's* profile (`resolve_trusted_workspace(..., profile=session.profile)`).
+- **`todos`.** Not a separate store — `api/todo_state.py::derive_todo_state(messages)` derives todos
+  from the session's own messages, so they inherit the session's profile scope automatically.
+- **`insights` / `terminal`.** See G6 / G7 above — both were real gaps and are now fixed.
+
+**Still open (B2):** the `hermes-gateway` (`127.0.0.1:8642`) cross-user reachability audit (read-only;
+the gateway process is out of scope to modify per the brief). Agent-state isolation under concurrent
+multi-user load is governed by the Option A decision in §2.3.
+
