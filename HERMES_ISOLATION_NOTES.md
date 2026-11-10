@@ -469,3 +469,58 @@ defense-in-depth (the shared gateway is effectively su1's). Left unchanged to av
 ability to manage the shared gateway and to stay within the "fix definite per-user data-ownership gaps"
 scope.
 
+### 2.6 Option A resolution — the context-local override is already upstream; the B3 race is not reachable (2026-11-10)
+
+> Follow-up to the §2.3 Option A decision. Before touching any code, a **read-only audit** of
+> `hermes-agent` was performed (after the `~/.hermes` tar backup
+> `backups/hermes-home-pre-optionA-20261109T120343Z.tar.gz`). The audit found that **Option A's goal
+> (airtight, concurrent per-user isolation) is already met by the existing code** — the "sizable
+> hermes-agent migration" is a no-op, because upstream already implemented the context-local override and
+> made every per-user state module dynamic-capable. **No code was changed and the clean upstream
+> `hermes-agent` repo was not forked.**
+
+**Evidence (all read-only, verified against the clean upstream checkout, branch `main`):**
+
+1. **The override mechanism is upstream.** `hermes_constants.py` provides
+   `_HERMES_HOME_OVERRIDE: ContextVar`, `set_hermes_home_override()` / `reset_hermes_home_override()`, and
+   an **override-aware** `get_hermes_home()` (resolution order: context-local override → `HERMES_HOME`
+   env → platform default). This is not something we add.
+2. **Every per-user state module is already dynamic-capable** (resolves home from the override at **call
+   time**, not a static import snapshot):
+   - **Session store** (`state.db`, the most critical per-user state): `hermes_state.py:203`
+     `_default_db_path()` calls `get_hermes_home()` **fresh at call time**; `SessionDB.__init__`
+     (`hermes_state.py:583`) uses it. A bare `SessionDB()` inside an agent turn resolves to the active
+     profile's `state.db`.
+   - **Cron**: `cron/jobs.py` `use_cron_store()` / dynamic `_get_hermes_home()` (see the `#4707` comment —
+     "Cross-profile callers must scope paths with use_cron_store() instead of mutating these
+     process-wide").
+   - **Skills**: `tools/skills_tool.py` `_skills_dir()` → `get_hermes_home() / "skills"` at call time.
+3. **The WebUI already installs the override per agent turn** (`api/streaming.py:14427`
+   `_set_streaming_hermes_home_override`), and **already skips monkey-patching** modules that are
+   dynamic-capable (`_skill_modules_support_profile_home` check, `api/streaming.py:14450-14470`).
+4. **No production per-user-state reader bypasses the override.** A repo-wide grep for raw
+   `os.environ['HERMES_HOME']` / `get_process_hermes_home()` returned **only** `evals/` (standalone
+   test/eval harnesses that set the env themselves) — **none** in the agent path.
+
+**Conclusion:** the §2.3 race ("two concurrent turns interleave the process-global `HERMES_HOME` and a
+tool that reads it at call time resolves the wrong user's home") is **not reachable** in the current
+code: every per-user state reader resolves from the context-local override (set per turn), not from the
+process-global env. The only residual artifact is the **redundant** process-global
+`os.environ['HERMES_HOME']` swap (`api/streaming.py:14497`), kept "as fallback for tools that bypass
+thread-local" — of which **none exist in production**. It is harmless (always set to the correct active
+profile home) and is **not** a live race because nothing reads it.
+
+**Actions taken (this workstream):**
+- **Documented** this finding (this section) with evidence.
+- **Deliberately did NOT** fork `hermes-agent` (it is a clean upstream checkout and already correct) and
+  **did NOT** remove the redundant `os.environ['HERMES_HOME']` swap from the live agent path — both would
+  be unnecessary risk with no isolation benefit. (Removing the swap remains an optional
+  belt-and-suspenders cleanup, held pending explicit user sign-off.)
+- **Verification deferred to Phase C:** the test suite will assert that a bare `SessionDB()` / skill op
+  resolves to the active profile's home (the override), not the process env — proving the isolation
+  holds, not just that it is argued.
+
+**Decision (2026-11-10, user):** proceed with the **document + verify** path (accept Option A as already
+satisfied upstream; prove it in the Phase C test suite). The two higher-risk alternatives — removing the
+live env swap and forking `hermes-agent` — are **not** being done.
+
