@@ -21634,7 +21634,10 @@ def handle_post(handler, parsed) -> bool:
             ensure_trusted_auth_session,
             parse_cookie,
         )
-        from api.profiles import _PROFILE_ID_RE, get_active_profile_name, list_profiles_api
+        # NOTE: get_active_profile_name is used from the module-level import
+        # (api.profiles), NOT re-imported here — a local import would shadow it
+        # for the rest of handle_post and re-break #5420 (profile switch).
+        from api.profiles import _PROFILE_ID_RE, list_profiles_api
 
         session_info = ensure_trusted_auth_session(handler)
         if not session_info or not session_info.get("admin"):
