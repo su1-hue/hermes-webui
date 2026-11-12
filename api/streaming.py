@@ -1283,6 +1283,32 @@ from api.agent_runtime import ensure_agent_runtime_current, get_ai_agent_class
 # dependencies are not ready yet, _get_ai_agent() retries when a chat starts.
 AIAgent = get_ai_agent_class()
 
+# Role-gated tools (server-side enforcement, default-deny for non-admins).
+# A non-admin per-user profile session (any profile other than "default") is
+# restricted to this safe, workspace-confined allowlist: web search, vision,
+# todos, memory, session search and clarify. Everything that can touch the host
+# — terminal, file read/write, cron/scheduled jobs, code execution, delegation,
+# computer use, browser, connections, skills and all mcp-* toolsets — is
+# stripped. This is an ALLOWLIST (AIAgent enables only listed toolsets), so it
+# overrides any per-session or global toolset config for a non-admin profile.
+# The "default" profile (admin / hermes-admins group) and the auth-disabled
+# operator (profile is None) keep the full toolset.
+_NON_ADMIN_TOOLSETS = ("web", "vision", "todo", "memory", "session_search", "clarify")
+
+
+def _apply_non_admin_toolset_restriction(profile_name, current_toolsets):
+    """Return the toolset list the agent should run with for this session.
+
+    A non-admin per-user profile (any name other than ``"default"``) is forced
+    to the safe, workspace-confined allowlist (``_NON_ADMIN_TOOLSETS``) so it can
+    never run terminal/file/cron/MCP/host tools — server-side, default deny. The
+    ``"default"`` profile (admin / hermes-admins group) and the auth-disabled
+    operator (``profile_name is None``) keep ``current_toolsets`` unchanged.
+    """
+    if profile_name is not None and profile_name != "default":
+        return list(_NON_ADMIN_TOOLSETS)
+    return current_toolsets
+
 
 def _get_ai_agent():
     """Return AIAgent class, retrying the import if the initial attempt failed.
@@ -15408,6 +15434,24 @@ def _run_agent_streaming(
                         _toolsets = _override
             except Exception as _ts_err:
                 print(f"[webui] WARNING: failed to read per-session toolsets for {session_id}: {_ts_err}", flush=True)
+
+            # Role-gated tools (server-side, default-deny): a non-admin
+            # per-user profile (any name other than "default") runs with ONLY
+            # the safe, workspace-confined toolsets. This runs AFTER the
+            # per-session override so it always wins: a non-admin can never
+            # regain terminal/file/cron/MCP/host tools via session config.
+            # The "default" profile (admin) and the auth-disabled operator
+            # (profile is None) keep the full toolset.
+            try:
+                _toolsets = _apply_non_admin_toolset_restriction(
+                    _resolved_profile_name, _toolsets
+                )
+            except Exception as _role_ts_err:
+                print(
+                    f"[webui] WARNING: failed to apply non-admin toolset "
+                    f"restriction for {session_id}: {_role_ts_err}",
+                    flush=True,
+                )
 
             # Fallback model chain from profile config (e.g. for rate-limit or
             # provider recovery). Match Hermes CLI/gateway semantics:

@@ -170,6 +170,7 @@ def complete_authorization_code_flow(
         claims,
         allow_claim=cfg.get("allow_claim"),
         allow_values=cfg.get("allow_values") or [],
+        allow_any=bool(cfg.get("allow_any", False)),
     )
     return {
         "next_path": pending["next_path"],
@@ -213,6 +214,11 @@ def _resolve_oidc_config() -> dict[str, Any]:
         "scopes": scopes,
         "allow_claim": str(pick("allow_claim", "HERMES_WEBUI_OIDC_ALLOW_CLAIM") or "").strip(),
         "allow_values": allow_values,
+        # Open sign-in: when true, ANY verified user is allowed in (the
+        # allowlist is skipped). Signature/issuer/audience/nonce/expiry checks
+        # still run before this is consulted. Admin is still group-only.
+        "allow_any": str(pick("allow_any", "HERMES_WEBUI_OIDC_ALLOW_ANY") or "").strip().lower()
+        in ("1", "true", "yes", "on"),
         "token_auth_method": _normalize_token_auth_method(
             pick("token_auth_method", "HERMES_WEBUI_OIDC_TOKEN_AUTH_METHOD")
         ),
@@ -961,7 +967,14 @@ def _enforce_allowlist(
     *,
     allow_claim: str,
     allow_values: list[str],
+    allow_any: bool = False,
 ) -> None:
+    # Open sign-in: every verified user is allowed in. The token signature,
+    # issuer, audience, nonce and expiry were all verified before this call,
+    # so skipping the allowlist here does not weaken any cryptographic check.
+    # (Admin is still determined separately, by hermes-admins group only.)
+    if allow_any:
+        return
     if not allow_claim:
         return
     claim_value = _get_claim_path(claims, allow_claim)

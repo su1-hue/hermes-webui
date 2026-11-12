@@ -13366,16 +13366,59 @@ def _oidc_login_html(parsed) -> str:
 _HERMES_ADMIN_GROUP = "hermes-admins"
 _PROFILE_ID_RE_STR = r"[a-z0-9][a-z0-9_-]{0,63}"
 
+# NOTE: an operator-email admin fallback (formerly _hermes_admin_emails,
+# defaulting to the primary operator address) was intentionally removed. Admin
+# is now determined ONLY by membership of the hermes-admins group
+# (see _hermes_identity_from_oidc). Do not reintroduce an email-based rule.
 
-def _hermes_admin_emails() -> set:
-    """Operator emails that are treated as admins regardless of group membership.
+# Host-touching API routes restricted to the hermes-admins group. A non-admin
+# (per-user profile) calling any of these directly is refused with 403,
+# server-side. This complements the agent toolset restriction in streaming.py
+# (a non-admin agent has no terminal/file/cron/MCP tools at all). /api/file/*
+# and /api/workspace/* are deliberately NOT gated — they are workspace-confined
+# to the caller's own profile home and are safe for every signed-in user.
+_HERMES_ADMIN_ONLY_ROUTE_PREFIXES = (
+    "/api/terminal/",
+    "/api/mcp/",
+    "/api/crons/",
+    "/api/git/",
+)
 
-    Overridable via HERMES_WEBUI_ADMIN_EMAILS (comma-separated); defaults to the
-    primary operator. Membership in the hermes-admins group is an independent,
-    equivalent admin signal (see _hermes_identity_from_oidc).
+
+def _hermes_host_route_refused(handler, parsed) -> bool:
+    """Server-side gate for hermes-admins-only, host-touching routes.
+
+    Returns True (a 403 has been sent, request handled) when a non-admin calls
+    one of the gated routes; False otherwise (let normal dispatch proceed).
+
+    Allowed through:
+      - the auth-disabled operator path (is_auth_enabled() is False);
+      - trusted/password (operator) sessions, not per-user OIDC profiles;
+      - admin sessions (hermes-admins group).
+    Refused (403):
+      - auth enabled, and the session is an OIDC non-admin — or missing.
     """
-    raw = os.getenv("HERMES_WEBUI_ADMIN_EMAILS", "").strip() or "su1@vr2.in"
-    return {e.strip().lower() for e in raw.split(",") if e.strip()}
+    path = getattr(parsed, "path", "") or ""
+    if not any(path.startswith(p) for p in _HERMES_ADMIN_ONLY_ROUTE_PREFIXES):
+        return False
+    from api.auth import ensure_trusted_auth_session, is_auth_enabled
+    from api.helpers import j
+    if not is_auth_enabled():
+        return False  # operator path: no per-user identity to gate
+    session_info = ensure_trusted_auth_session(handler)
+    if not session_info:
+        j(handler, {"error": "Forbidden"}, status=403)
+        return True
+    if session_info.get("auth_type") != "oidc":
+        return False  # trusted/password operator session
+    if session_info.get("admin"):
+        return False  # hermes-admins member
+    j(
+        handler,
+        {"error": "Forbidden: this action requires the hermes-admins group"},
+        status=403,
+    )
+    return True
 
 
 def _hermes_profile_for_identity(email: str, sub: str) -> str:
@@ -13401,9 +13444,10 @@ def _hermes_identity_from_oidc(result: dict) -> dict:
 
     ``result`` is the dict returned by ``complete_authorization_code_flow`` with
     keys ``subject``, ``email``, ``claims`` (full verified ID-token claims) and
-    ``next_path``. Admin = member of the hermes-admins group OR an operator email.
-    Admins bind to the ``default`` profile (which owns all legacy data); everyone
-    else gets a deterministic per-user profile.
+    ``next_path``. Admin = member of the hermes-admins group — the ONLY admin
+    rule (no operator-email fallback). Admins bind to the ``default`` profile
+    (which owns all legacy data); everyone else gets a deterministic per-user
+    profile.
     """
     claims = result.get("claims") or {}
     email = str(result.get("email") or claims.get("email") or "").strip()
@@ -13415,7 +13459,10 @@ def _hermes_identity_from_oidc(result: dict) -> dict:
         groups = {str(g).strip().lower() for g in groups_raw if str(g).strip()}
     else:
         groups = set()
-    is_admin = (_HERMES_ADMIN_GROUP in groups) or (email.lower() in _hermes_admin_emails())
+    # Admin is determined ONLY by membership of the hermes-admins group. There
+    # is no operator-email fallback: a user in hermes-admins is an admin, and
+    # no one else is — even an otherwise-trusted operator address.
+    is_admin = _HERMES_ADMIN_GROUP in groups
     profile = "default" if is_admin else _hermes_profile_for_identity(email, sub)
     return {
         "email": email,
@@ -16360,6 +16407,11 @@ def handle_get(handler, parsed) -> bool:
     if proxy_result is not False:
         return proxy_result
 
+    # Server-side gate: hermes-admins-only host routes (terminal/MCP/cron/git)
+    # are refused for non-admin per-user profiles before normal dispatch.
+    if _hermes_host_route_refused(handler, parsed):
+        return True
+
     if parsed.path.startswith("/session/static/"):
         # Strip the leading "/session" so _serve_static() sees a path that
         # starts with "/static/" (its required prefix). _serve_static enforces
@@ -16609,9 +16661,13 @@ def handle_get(handler, parsed) -> bool:
                     "OIDC: failed to auto-create profile %s", profile, exc_info=True
                 )
 
+        # username must be non-empty: a user whose ID token carries no
+        # ``email`` claim (only ``sub``) still gets a session. Fall back to the
+        # stable sub, then the deterministic profile slug.
+        username = email or (identity["sub"] or profile)
         cookie_val = create_session(
             auth_type="oidc",
-            username=email,
+            username=username,
             bound_profile=profile,
             extra={"admin": is_admin, "sub": identity["sub"], "groups": identity["groups"]},
         )
@@ -18140,6 +18196,10 @@ def _llm_update_summary(system_prompt: str, user_prompt: str, active_profile: st
 def handle_post(handler, parsed) -> bool:
     """Handle all POST routes. Returns True if handled, False for 404."""
     diag = RequestDiagnostics.maybe_start("POST", parsed.path, logger=logger, print_fn=getattr(handler, '_safe_webui_print', None))
+    # Server-side gate: hermes-admins-only host routes (terminal/MCP/cron/git)
+    # are refused for non-admin per-user profiles before normal dispatch.
+    if _hermes_host_route_refused(handler, parsed):
+        return True
     if parsed.path == "/api/csp-report":
         if diag:
             diag.stage("csp_report")

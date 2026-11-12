@@ -480,8 +480,8 @@ def test_check_auth_page_unauthenticated_redirects_to_oidc_start(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_identity_admin_group_binds_to_default(monkeypatch):
-    monkeypatch.setattr(routes, "_hermes_admin_emails", lambda: set())
+def test_identity_admin_group_binds_to_default():
+    # hermes-admins membership is the ONLY admin rule: it binds to "default".
     result = {
         "email": "admin@ex.com",
         "subject": "sub-a",
@@ -493,16 +493,16 @@ def test_identity_admin_group_binds_to_default(monkeypatch):
     assert "hermes-admins" in ident["groups"]
 
 
-def test_identity_operator_email_is_admin_without_group(monkeypatch):
-    monkeypatch.setattr(routes, "_hermes_admin_emails", lambda: {"op@ex.com"})
+def test_identity_operator_email_without_admins_group_is_not_admin():
+    # The old operator-email admin rule is gone: even a trusted operator
+    # address is NOT an admin unless they are in the hermes-admins group.
     result = {"email": "OP@ex.com", "subject": "sub-op", "claims": {"groups": ["users"]}}
     ident = routes._hermes_identity_from_oidc(result)
-    assert ident["is_admin"] is True
-    assert ident["profile"] == "default"
+    assert ident["is_admin"] is False
+    assert ident["profile"] != "default"
 
 
-def test_identity_non_admin_gets_deterministic_per_user_profile(monkeypatch):
-    monkeypatch.setattr(routes, "_hermes_admin_emails", lambda: set())
+def test_identity_non_admin_gets_deterministic_per_user_profile():
     result = {"email": "Alice@Ex.com", "subject": "sub-alice", "claims": {"groups": ["users"]}}
     ident = routes._hermes_identity_from_oidc(result)
     assert ident["is_admin"] is False
