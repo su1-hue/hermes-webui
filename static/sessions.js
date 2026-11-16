@@ -3100,6 +3100,30 @@ async function loadSession(sid){
     return loadSession(continuationSid,{...opts,_continuationParentSid:sid,skipLineageResolve:true,skipContinuationResolve:true,force:true,_preloadNotified:true});
   }
   S.session=data.session;
+  // Admin cross-profile view: this session belongs to a different profile than
+  // the active one (only reachable for admins — the server gate refuses it for
+  // everyone else). Switch to that profile (server-audited) so the "Viewing as
+  // <user>" banner shows and the session context stays consistent, then reload
+  // so every panel re-reads from the now-active profile. If the switch fails we
+  // keep the already-loaded session (the admin can retry via the titlebar user
+  // switcher).
+  {
+    const _loadedProfile=data.session.profile;
+    if(typeof _loadedProfile==='string'&&_loadedProfile.length
+       &&_loadedProfile!==S.activeProfile){
+      if(!_isCurrentLoad()){
+        _rearmActiveSessionStream();
+        return;
+      }
+      try{
+        if(typeof showToast==='function') showToast(`Switching to ${_loadedProfile} profile for this session…`,2200);
+        await _switchProfileForSessionLoad(_loadedProfile);
+        if(_isCurrentLoad()) location.reload();
+      }catch(_switchErr){
+        // keep the already-loaded session
+      }
+    }
+  }
   if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);
   if(typeof _clearEmptyComposerModelOverride==='function') _clearEmptyComposerModelOverride();
   // Loading a real existing session abandons any pre-session toolset override

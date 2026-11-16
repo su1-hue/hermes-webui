@@ -534,13 +534,27 @@ def _session_visible_to_active_profile(session_profile, handler=None) -> bool:
     /api/sessions, even when the request has no hermes_profile cookie and the
     process-level active profile is the default/root profile. Direct unit-callers
     without a request handler keep the historical metadata-load behavior.
+
+    Admins may read sessions of ANY profile so the admin view can open another
+    user's chat. The admin decision uses the stored session flag (set at login
+    from the verified OIDC groups claim), never the active profile or any client
+    value. Non-admins are unchanged.
     """
     if handler is None:
         return True
     active_profile = _get_active_profile_name()
     if not isinstance(session_profile, str):
         session_profile = None
-    return _profiles_match(session_profile, active_profile)
+    if _profiles_match(session_profile, active_profile):
+        return True
+    try:
+        from api.auth import ensure_trusted_auth_session
+        _si = ensure_trusted_auth_session(handler)
+    except Exception:
+        _si = None
+    if _si and _si.get("admin"):
+        return True
+    return False
 
 
 def _session_profile_gate(handler, session, sid=None) -> bool:
@@ -573,6 +587,30 @@ def _session_profile_gate(handler, session, sid=None) -> bool:
     else:
         bad(handler, "Session not found", 404)
     return False
+
+
+def _audit_admin_cross_view(handler, session_profile, sid) -> None:
+    """Record an admin reading a session that belongs to another profile.
+
+    No-op unless the session's profile differs from the active profile AND the
+    requester is an admin (stored session flag from the verified OIDC groups
+    claim — never the active profile or any client value). Non-admins and
+    same-profile reads are not audited here.
+    """
+    if not session_profile:
+        return
+    if _profiles_match(session_profile, _get_active_profile_name()):
+        return
+    try:
+        from api.auth import ensure_trusted_auth_session
+        viewer = ensure_trusted_auth_session(handler)
+    except Exception:
+        viewer = None
+    if viewer and viewer.get("admin"):
+        _audit_admin_event(
+            "view_session", viewer.get("username") or "",
+            {"session_id": sid, "profile": session_profile},
+        )
 
 
 def _project_workspaces(proj) -> list:
@@ -15820,6 +15858,11 @@ def _handle_session_get(handler, parsed) -> bool:
             # otherwise emit a useless 409 with profile=null.
             if _diag: _diag.finish()
             return bad(handler, "Session not found", 404)
+        # Admin cross-profile view audit: the gate above passes for an admin
+        # reading a foreign profile's session (via the stored admin flag).
+        # Record who viewed which foreign session for accountability. Non-admins
+        # never reach this branch — the gate returns 409/404 for them first.
+        _audit_admin_cross_view(handler, _session_profile, sid)
         original_stream_id = getattr(s, "active_stream_id", None)
         _clear_stale_stream_state(s)
         cli_meta = _lookup_cli_session_metadata(sid) if _session_requires_cli_metadata_lookup(s) else {}
@@ -16162,6 +16205,9 @@ def _handle_session_get(handler, parsed) -> bool:
             "context_length": _persisted_cl,
             "threshold_tokens": _threshold_tokens,
             "last_prompt_tokens": getattr(s, "last_prompt_tokens", 0) or 0,
+            # Cross-profile marker (admin view): lets the frontend tell when a
+            # loaded session belongs to a different profile than the active one.
+            "profile": _session_profile,
         }
         if original_stream_id:
             try:
@@ -20282,7 +20328,19 @@ def handle_post(handler, parsed) -> bool:
                 return bad(handler, 'Authentication required', 401)
             bound_profile = str((session_info or {}).get("bound_profile") or "").strip() or None
             if bound_profile and name != bound_profile:
-                return bad(handler, "Profile is bound to the current session", 403)
+                # Admins (stored flag from the verified OIDC groups claim) may
+                # switch into another user's profile to view their sessions; the
+                # switch is audited. Non-admins stay pinned to their bound profile.
+                if not (session_info or {}).get("admin"):
+                    return bad(handler, "Profile is bound to the current session", 403)
+                from api.profiles import list_profiles_api
+                _existing = {p.get("name") for p in (list_profiles_api() or [])}
+                if name not in _existing:
+                    return bad(handler, "Profile not found", 404)
+                _audit_admin_event(
+                    "switch", (session_info or {}).get("username") or "",
+                    {"from": _get_active_profile_name(), "to": name, "via": "profile_switch"},
+                )
             # process_wide=False: don't mutate the process-global _active_profile.
             # Per-client profile is managed via cookie + thread-local (#798).
             result = switch_profile(name, process_wide=False)
