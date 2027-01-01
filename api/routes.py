@@ -590,7 +590,10 @@ def _session_visible_to_active_profile(session_profile, handler=None) -> bool:
         _si = ensure_trusted_auth_session(handler)
     except Exception:
         _si = None
-    if _si and _si.get("admin"):
+    # Fail closed: only a genuine dict session record (minted by api.auth from
+    # a verified cookie/header) can carry the admin flag. Missing or malformed
+    # handler state (including test doubles) must never widen visibility.
+    if isinstance(_si, dict) and _si.get("admin"):
         return True
     return False
 
@@ -644,7 +647,7 @@ def _audit_admin_cross_view(handler, session_profile, sid) -> None:
         viewer = ensure_trusted_auth_session(handler)
     except Exception:
         viewer = None
-    if viewer and viewer.get("admin"):
+    if isinstance(viewer, dict) and viewer.get("admin"):
         _audit_admin_event(
             "view_session", viewer.get("username") or "",
             {"session_id": sid, "profile": session_profile},
@@ -28832,13 +28835,24 @@ def _handle_session_sse_stream(handler, parsed):
 
     # B4: per-user isolation — a non-admin may only stream their own session's
     # channel. Refuse BEFORE subscribing so another user's live events can never
-    # reach a foreign tab.
+    # reach a foreign tab. Isolation is a multi-user concept: with
+    # authentication disabled there is a single operator and no foreign user to
+    # isolate from, so the gate only applies when auth is enabled (mirroring the
+    # role-gated toolset restriction, which likewise leaves the auth-disabled
+    # operator unrestricted). If the auth check itself errors, fail closed and
+    # enforce the gate.
     try:
-        _gate_session = get_session(sid, metadata_only=True)
-    except KeyError:
-        return bad(handler, "Session not found", 404)
-    if not _session_profile_gate(handler, _gate_session, sid):
-        return
+        from api.auth import is_auth_enabled
+        _auth_enabled = is_auth_enabled()
+    except Exception:
+        _auth_enabled = True
+    if _auth_enabled:
+        try:
+            _gate_session = get_session(sid, metadata_only=True)
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        if not _session_profile_gate(handler, _gate_session, sid):
+            return
 
     # The (re)subscribing tab reports its last-known message_count via
     # ?known_count=N so the on-subscribe self-heal can detect a server-initiated
